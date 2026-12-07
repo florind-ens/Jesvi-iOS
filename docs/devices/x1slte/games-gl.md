@@ -2,6 +2,11 @@
 
 **State (2026-11-12):** Angry Birds Space and Leo's Fortune run and draw (user-verified). Commit 09b9956.
 
+**2026-12-08:** Infinity Blade 1.4.3 (`SwordGame`) displays the 3D scene on a
+Galaxy S20 running Jesvi iOS 16.5. The test confirmed a visible scene after the
+intro and captured two different non-black frames. `SwordGame` is in the
+default `EAGL_APPS` list.
+
 ## Why games were black or crashed
 iOS 16's OpenGL ES (OpenGLES.framework -> AppleMetalGLRenderer) runs on Metal. It makes its shaders with
 `-[MTLDevice newFunctionWithGLESIR:inputsDescription:functionType:]`; the function's bitcode is Apple's private
@@ -22,12 +27,18 @@ etc/inject.conf) into the programs named in build.sh `EAGL_APPS`:
   `glEGLImageTargetTexture2DOES` takes an IOSurface ID), waits for the GPU, and sets it as `layer.contents`. The
   surface on screen is never written. CPU readback is the fallback if the GPU path fails.
 - Any other EAGLContext method logs once (`redwood-eagl: ... not had here`) and returns 0.
+- The game shim resolves Apple's multisample framebuffers with `glBlitFramebuffer`.
+  It decodes PVRTC1 RGB and RGBA textures to RGBA8 before Mesa uploads them,
+  including small mip levels. The decoder handles client-memory uploads and
+  whole-level replacements.
 
 **Never link `-framework OpenGLES` into it:** the gl* names then bind to Apple's, and every call loops back forever
 (game at 100% CPU, nothing drawn).
 
 ## Adding a game
 Its executable name (`CFBundleExecutable`) into `EAGL_APPS` in build.sh (space-separated), rebuild root.apfs.
+The source build of the game shim requires Cargo and Rust's `aarch64-apple-ios`
+target (`rustup target add aarch64-apple-ios`).
 Without a reboot: `sysctl -w kern.exec_inject="$(sysctl -n kern.exec_inject);/redwood/lib/libredwood-eagl.dylib NAME"`
 (sysctl is /var/jb/usr/sbin/sysctl), then relaunch the game.
 
@@ -38,6 +49,5 @@ Without a reboot: `sysctl -w kern.exec_inject="$(sysctl -n kern.exec_inject);/re
 
 ## Open
 - Only named games; ES 1 fixed-function games not covered (Mesa ES profile has no ES 1).
-- PVRTC compressed textures (common in old iOS games) are not decoded.
 - Leo's Fortune draws at 1280x960 and scales itself up (looks stretched): the game, not this.
 - Possible next: a fence instead of glFinish per frame; inject into all apps that link OpenGLES.

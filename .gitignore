@@ -54,6 +54,8 @@ __pycache__/
 !/userland/rc.*
 !/userland/com.hakios.*.plist
 !/userland/src/
+!/userland/pvrtc/
+/userland/pvrtc/target/
 !/userland/libmini/
 !/userland/var/
 !/userland/var-y2s/

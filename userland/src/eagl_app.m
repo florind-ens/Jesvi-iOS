@@ -87,6 +87,9 @@ static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 #define eagl_trace(...)                 say(__VA_ARGS__)
 static void eagl_trace_floats(const float *values, int count) { (void)values; (void)count; }
 static long eagl_missing(void *context, unsigned offset);
+static void my_glResolveMultisampleFramebufferAPPLE(void *context);
+static void my_glCompressedTexImage2D(void *, GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *);
+static void my_glCompressedTexSubImage2D(void *, GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *);
 #define EAGL_ENTER(context, offset)     ((void)(context))
 #define EAGL_LEAVE(context, offset)     ((void)(context))
 
@@ -139,6 +142,122 @@ extern void glFinish(void);
 #define GL_NEAREST                      0x2600
 #define GL_SCISSOR_TEST                 0x0c11
 #define GL_RASTERIZER_DISCARD           0x8c89
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8cd0
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8cd1
+#define GL_RENDERBUFFER_WIDTH           0x8d42
+#define GL_RENDERBUFFER_HEIGHT          0x8d43
+#define GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG 0x8c00
+#define GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG 0x8c03
+#define GL_MAX_TEXTURE_SIZE             0x0d33
+#define GL_PIXEL_UNPACK_BUFFER_BINDING  0x88ef
+#define GL_UNPACK_ROW_LENGTH            0x0cf2
+#define GL_UNPACK_SKIP_ROWS             0x0cf3
+#define GL_UNPACK_SKIP_PIXELS           0x0cf4
+#define GL_UNPACK_ALIGNMENT             0x0cf5
+#define GL_TEXTURE_WIDTH                0x1000
+#define GL_TEXTURE_HEIGHT               0x1001
+
+extern bool redwood_decode_pvrtc1(uint32_t format, size_t width, size_t height,
+    const uint8_t *data, size_t data_len, uint32_t *pixels);
+
+static void
+my_glResolveMultisampleFramebufferAPPLE(void *context __unused)
+{
+	GLint type = 0, source = 0, bound = 0, width = 0, height = 0;
+
+	/* The APPLE extension resolves color attachment zero using the existing read and draw bindings. */
+	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+	    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+	if (type != GL_RENDERBUFFER) {
+		return;
+	}
+	glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+	    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &source);
+	glGetIntegerv(GL_RENDERBUFFER_BINDING, &bound);
+	glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)source);
+	glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &width);
+	glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &height);
+	glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)bound);
+	glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+/* GLES presents the decoded level to the game as an ordinary RGBA texture. */
+static bool
+upload_pvrtc1(GLenum target, GLint level, GLenum format, GLsizei width, GLsizei height,
+    GLsizei size, const void *data, bool subimage)
+{
+	static const GLenum unpack_parameters[] = {
+		GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_ALIGNMENT,
+	};
+	static const GLint decoded_unpack[] = { 0, 0, 0, 4 };
+	GLint unpack[sizeof(unpack_parameters) / sizeof(unpack_parameters[0])];
+	GLint unpack_buffer = 0, max_size = 0;
+
+	if (format < GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG || format > GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG ||
+	    width <= 0 || height <= 0 || size <= 0 || data == NULL) {
+		return false;
+	}
+	glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+	if (unpack_buffer != 0 || width > max_size || height > max_size) {
+		return false;
+	}
+	if (subimage) {
+		GLint level_width = 0, level_height = 0;
+
+		glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &level_width);
+		glGetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &level_height);
+		if (width != level_width || height != level_height) {
+			return false;
+		}
+	}
+
+	uint32_t *pixels = calloc((size_t)width * (size_t)height, sizeof(*pixels));
+	if (pixels == NULL) {
+		return false;
+	}
+	if (!redwood_decode_pvrtc1(format, (size_t)width, (size_t)height, data, (size_t)size, pixels)) {
+		free(pixels);
+		return false;
+	}
+
+	for (size_t i = 0; i < sizeof(unpack) / sizeof(unpack[0]); i++) {
+		glGetIntegerv(unpack_parameters[i], &unpack[i]);
+		if (unpack[i] != decoded_unpack[i]) {
+			glPixelStorei(unpack_parameters[i], decoded_unpack[i]);
+		}
+	}
+	if (subimage) {
+		glTexSubImage2D(target, level, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	} else {
+		glTexImage2D(target, level, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	}
+	for (size_t i = 0; i < sizeof(unpack) / sizeof(unpack[0]); i++) {
+		if (unpack[i] != decoded_unpack[i]) {
+			glPixelStorei(unpack_parameters[i], unpack[i]);
+		}
+	}
+	free(pixels);
+	return true;
+}
+
+static void
+my_glCompressedTexImage2D(void *context __unused, GLenum target, GLint level, GLenum format,
+    GLsizei width, GLsizei height, GLint border, GLsizei size, const void *data)
+{
+	if (border != 0 || !upload_pvrtc1(target, level, format, width, height, size, data, false)) {
+		glCompressedTexImage2D(target, level, format, width, height, border, size, data);
+	}
+}
+
+static void
+my_glCompressedTexSubImage2D(void *context __unused, GLenum target, GLint level, GLint xoffset,
+    GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei size, const void *data)
+{
+	if (xoffset != 0 || yoffset != 0 || !upload_pvrtc1(target, level, format, width, height, size, data, true)) {
+		glCompressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, size, data);
+	}
+}
 
 /* ---- the log ------------------------------------------------------------------------------------- */
 

@@ -141,7 +141,7 @@ INJECT=${INJECT-"/redwood/lib/libredwood.dylib backboardd containermanagerd cont
 /redwood/lib/libredwood-tweaks.dylib Preferences imagent Camera
 /redwood/lib/libredwood-files.dylib fileproviderd LocalStorageFileProvider SaveToFiles com.apple.DocumentManager.Service
 /redwood/lib/libredwood-finder.dylib lockdownd
-/redwood/lib/libredwood-eagl.dylib ${EAGL_APPS-AngryBirdsSpace Leos_fortune}
+/redwood/lib/libredwood-eagl.dylib ${EAGL_APPS-AngryBirdsSpace Leos_fortune SwordGame}
 /var/jb/redwood/lib/libredwood-calls.dylib callservicesd
 /var/jb/usr/lib/libredwood-metalon.dylib PhotosPosterProvider GradientPosterExtension EmojiPosterExtension
 /var/jb/usr/lib/libredwood-duet.dylib duetexpertd
@@ -461,10 +461,12 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 				src/eagl.c src/gl_osmesa.c
 			# OpenGL ES for games by Mesa instead of iOS's GL-on-Metal (src/eagl_app.m); no -framework
 			# OpenGLES: its gl* names must bind to Mesa's, or every call loops back into iOS's library
+			IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-16.5} "${CARGO:-cargo}" build --locked --release \
+				--manifest-path pvrtc/Cargo.toml --target aarch64-apple-ios --target-dir obj/pvrtc
 			./mkeagl.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl_app.m > obj/eagl_app_gen.h
-			$DYN -fobjc-arc -dynamiclib -install_name /redwood/lib/libredwood-eagl.dylib -Iobj -framework Foundation \
+			$DYN -fobjc-arc -dynamiclib -Wl,-dead_strip -install_name /redwood/lib/libredwood-eagl.dylib -Iobj -framework Foundation \
 				-framework QuartzCore -framework IOSurface -lobjc $M/libOSMesa.8.dylib -o obj/libredwood-eagl.dylib \
-				src/eagl_app.m
+				src/eagl_app.m obj/pvrtc/aarch64-apple-ios/release/libredwood_pvrtc.a
 			$DYN -framework CoreFoundation -framework IOKit $M/libOSMesa.8.dylib -o obj/gl_test src/gl_test.c
 			# ... and what this GPU makes of an unsigned integer turned into a float (src/u2f_test.c)
 			$DYN $M/libOSMesa.8.dylib -o obj/u2f_test src/u2f_test.c
@@ -651,7 +653,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		if [ -f obj/u2f_test ]; then cp obj/u2f_test root/bin/; fi   # an "if": see the inject.conf loop below
 		[ -f obj/air_run ] && cp obj/air_run root/bin/
 		[ "$GL" = test ] || cp obj/libredwood-gl.dylib root/lib/
-		[ -f obj/libredwood-eagl.dylib ] && cp obj/libredwood-eagl.dylib root/lib/
+		if [ -f obj/libredwood-eagl.dylib ]; then
+			cp obj/libredwood-eagl.dylib pvrtc/texture2ddecoder.LICENSE root/lib/
+		fi
 	fi
 	# a program is not started with a library that is not there: it would not start at all
 	echo "$INJECT" | while read -r library names; do
