@@ -27,7 +27,7 @@ Do not rewrite logic that already exists in a popular Rust library or in a refer
   `tools/oneios-tool/crates/*` (`oneios-image`, `oneios-ios`, `oneios-sym`, `oneios-ksym`, `oneios-log`,
   `oneios-ioslog`, `oneios-a64`, `oneios-phone`, ...) and the on-device runtime under `runtime/*`.
   Example: arm64e PAC lowering for iOS 27 is `oneios-a64`; do not grow a second copy of it.
-- Existing CLIs installed with Cargo instead of reimplemented: `op10tool` (akshaynexus/iOSPlus10) and
+- Existing CLIs installed with Cargo instead of reimplemented (on Windows: in WSL, see tools/s20ctl/README.md): `op10tool` (akshaynexus/iOSPlus10) and
   `oneios-tool` (akshaynexus/OneiOS); `tools/s20ctl` wraps both.
 - New code only when nothing above covers it, in Rust (tools, loaders, UEFI apps with `uefi`, daemons, driver
   logic behind a thin C/C++ shim). C or C++ only where Rust cannot go: XNU itself, IOKit's C++ interfaces, patches

@@ -33,11 +33,35 @@ cargo install --git https://github.com/akshaynexus/OneiOS  --rev ca1ee890d8f4b9d
 `ureq` is built without TLS (rwlogd is plain HTTP), so the crate needs no C compiler of its own; a Rust toolchain
 that can link (Xcode's on macOS, MSVC Build Tools or llvm-mingw on Windows) is enough.
 
+### Windows: the two wrapped CLIs run in WSL
+
+`op10tool` and `oneios-tool` build for Linux and macOS only (`op10tool` uses `std::os::unix` and
+`SEEK_DATA`/`SEEK_HOLE`; `oneios-tool` pulls `sha2-asm`, which refuses Windows targets). On Windows, install them in
+WSL; `s20ctl` (a native Windows program) runs them from WSL's `~/.cargo/bin` when they are not on the Windows
+PATH, turning `C:\...` arguments into `/mnt/c/...`. `s20ctl doctor` shows them as `ok (WSL)`.
+`$S20CTL_WSL_DISTRO` picks a distribution other than the default one.
+
+```sh
+# in WSL (Ubuntu): rustup, then the two tools. op10tool from a checkout without submodules: cargo's own
+# submodule checkout of iOSPlus10 fails on Windows paths, and op10tool needs none of them.
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. "$HOME/.cargo/env"
+git clone --no-recurse-submodules https://github.com/akshaynexus/iOSPlus10 ~/src/iOSPlus10
+git -C ~/src/iOSPlus10 checkout 146e889430bab755329dde7104cc0fa002f44bfb
+cargo install --locked --path ~/src/iOSPlus10/tools/op10tool
+cargo install --locked --git https://github.com/akshaynexus/OneiOS --rev ca1ee890d8f4b9d6824738330b321d195e8fd1e6 oneios-tool
+```
+
+`s20ctl phone` through WSL needs adb inside WSL to reach the phone (usbipd-win, or WSL's mirrored networking with
+the Windows adb server); fastboot, `boot-log`, `log` and `ctl` stay on the Windows side.
+
 ## Limits (not yet checked on the phone)
 
 - `panic`: `oneios-tool sym kernel` was written for OneiOS's xnuhost logs and a `kernel.kc` collection. Jesvi
-  boots a plain XNU image (`xnu/mkxnuimg.py`), so pass its kernel by hand (`s20ctl panic -- --kernel PATH`,
-  see `oneios-tool sym kernel --help`); the raw panic block is always written first, whatever the symbolizer does.
+  boots a plain XNU image (`xnu/mkxnuimg.py`), so pass its kernel and an index folder by hand
+  (`s20ctl panic -- --kernel PATH --index DIR`, see `oneios-tool sym kernel --help`; outside a OneiOS checkout it
+  stops with "give --index DIR"). The raw panic block is always written first, whatever the symbolizer does.
+  Jesvi's kernel builds are on the Mac build host, so naming frames needs that `xnu.macho` copied over.
 - `ctl usb`: Jesvi's kernel has no UDP 5141 command server today; the phone is controlled through rwlogd.
 - The iOSPlus10 boot-log ring (`op10tool bootlog`, patch 0367) needs that kernel patch; Jesvi keeps the last run's
   log through the loader (`oem lastlog`) instead, which is what `boot-log` reads.

@@ -244,7 +244,7 @@ fn panic_cmd(log: Option<PathBuf>, out: &Path, no_sym: bool, sym_args: &[String]
     if no_sym {
         return Ok(ExitCode::SUCCESS);
     }
-    if !on_path("oneios-tool") {
+    if find_tool("oneios-tool").is_none() {
         eprintln!("s20ctl: oneios-tool is not installed, so the frames stay unnamed (see tools/s20ctl/README.md)");
         return Ok(ExitCode::SUCCESS);
     }
@@ -336,20 +336,81 @@ fn prepend(first: &str, rest: Vec<String>) -> Vec<String> {
 
 fn install_hint(tool: &str) -> &'static str {
     match tool {
+        "op10tool" if cfg!(windows) => "Linux/macOS only: install it in WSL (tools/s20ctl/README.md)",
+        "oneios-tool" if cfg!(windows) => "Linux/macOS only: install it in WSL (tools/s20ctl/README.md)",
         "op10tool" => "cargo install --git https://github.com/akshaynexus/iOSPlus10 op10tool",
         "oneios-tool" => "cargo install --git https://github.com/akshaynexus/OneiOS oneios-tool",
         _ => "",
     }
 }
 
-fn passthrough(tool: &str, args: &[String]) -> Result<ExitCode> {
-    let st = match Command::new(tool).args(args).status() {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("`{tool}` is not installed: {} (pinned revisions in tools/s20ctl/README.md)", install_hint(tool))
+/// Where a wrapped CLI runs. op10tool and oneios-tool build for Linux and macOS only (Unix file APIs,
+/// sha2-asm), so on Windows they are installed in WSL and run there: `~/.cargo/bin/<tool>` of the default
+/// distribution, or of `$S20CTL_WSL_DISTRO`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Runner {
+    Native,
+    Wsl,
+}
+
+fn find_tool(tool: &str) -> Option<Runner> {
+    if on_path(tool) {
+        Some(Runner::Native)
+    } else if cfg!(windows) && wsl_command(&["test", "-x"], tool, &[]).status().map(|s| s.success()).unwrap_or(false) {
+        Some(Runner::Wsl)
+    } else {
+        None
+    }
+}
+
+/// `wsl.exe [-d DISTRO] -e sh -c '<pre> "$HOME/.cargo/bin/$0" "$@"' TOOL ARGS...`; WSL starts in the
+/// Windows working directory (/mnt/c/...), so relative paths keep working.
+fn wsl_command(pre: &[&str], tool: &str, args: &[String]) -> Command {
+    let mut c = Command::new("wsl.exe");
+    if let Ok(d) = std::env::var("S20CTL_WSL_DISTRO") {
+        if !d.is_empty() {
+            c.args(["-d", &d]);
         }
-        Err(e) => return Err(e).with_context(|| format!("run {tool}")),
+    }
+    let script = format!("{} \"$HOME/.cargo/bin/$0\" \"$@\"", if pre.is_empty() { "exec".to_string() } else { pre.join(" ") });
+    c.args(["-e", "sh", "-c", &script, tool]);
+    c.args(args.iter().map(|a| to_wsl_arg(a)));
+    c
+}
+
+/// A Windows path as WSL sees it: `C:\x\y` -> `/mnt/c/x/y` (also after `--opt=`), and `logs\f.txt` -> `logs/f.txt`
+/// when that file exists. Anything else goes through unchanged.
+fn to_wsl_arg(a: &str) -> String {
+    fn drive(p: &str) -> Option<String> {
+        let b = p.as_bytes();
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+            .then(|| format!("/mnt/{}/{}", (b[0] as char).to_ascii_lowercase(), p[3..].replace('\\', "/")))
+    }
+    if let Some(p) = drive(a) {
+        return p;
+    }
+    if let Some((k, v)) = a.split_once('=') {
+        if let Some(p) = drive(v) {
+            return format!("{k}={p}");
+        }
+    }
+    if a.contains('\\') && Path::new(a).exists() {
+        return a.replace('\\', "/");
+    }
+    a.to_string()
+}
+
+fn passthrough(tool: &str, args: &[String]) -> Result<ExitCode> {
+    let mut cmd = match find_tool(tool) {
+        Some(Runner::Native) => {
+            let mut c = Command::new(tool);
+            c.args(args);
+            c
+        }
+        Some(Runner::Wsl) => wsl_command(&[], tool, args),
+        None => bail!("`{tool}` is not installed: {} (pinned revisions in tools/s20ctl/README.md)", install_hint(tool)),
     };
+    let st = cmd.status().with_context(|| format!("run {tool}"))?;
     Ok(match st.code() {
         Some(c) => ExitCode::from(c.clamp(0, 255) as u8),
         None => ExitCode::FAILURE,
@@ -368,9 +429,18 @@ fn doctor(host: &str) -> Result<ExitCode> {
         ("op10tool", "op10tool", "op10, ctl usb"),
         ("oneios-tool", "oneios-tool", "panic symbols, phone, oneios"),
     ] {
-        let ok = on_path(bin);
-        let hint = if ok { String::new() } else { format!("  -> {}", install_hint(name)) };
-        println!("{:<12} {:<8} {why}{hint}", name, if ok { "ok" } else { "missing" });
+        let found = if name == "op10tool" || name == "oneios-tool" {
+            find_tool(bin)
+        } else {
+            on_path(bin).then_some(Runner::Native)
+        };
+        let state = match found {
+            Some(Runner::Native) => "ok",
+            Some(Runner::Wsl) => "ok (WSL)",
+            None => "missing",
+        };
+        let hint = if found.is_some() { String::new() } else { format!("  -> {}", install_hint(name)) };
+        println!("{:<12} {:<9} {why}{hint}", name, state);
     }
     let phone = match http_get(host, "/", 4) {
         Ok(_) => format!("rwlogd answers at {host} (iOS is up)"),
@@ -401,6 +471,17 @@ mod tests {
     fn cuts_the_last_panic() {
         let log = "boot\npanic(cpu 0 caller 0x1): first\nx\nreboot\npanic(cpu 3 caller 0x2): second\nframe 0\n";
         assert_eq!(panic_block(log).unwrap(), "panic(cpu 3 caller 0x2): second\nframe 0\n");
+    }
+
+    #[test]
+    fn windows_paths_for_wsl() {
+        use super::to_wsl_arg;
+        assert_eq!(to_wsl_arg(r"C:\Users\x\kernel.macho"), "/mnt/c/Users/x/kernel.macho");
+        assert_eq!(to_wsl_arg("D:/out/kc"), "/mnt/d/out/kc");
+        assert_eq!(to_wsl_arg(r"--kernel=C:\k\xnu.macho"), "--kernel=/mnt/c/k/xnu.macho");
+        assert_eq!(to_wsl_arg("--slide"), "--slide");
+        assert_eq!(to_wsl_arg("0xfffffff007000000"), "0xfffffff007000000");
+        assert_eq!(to_wsl_arg(r"no\such\file"), r"no\such\file");
     }
 
     #[test]
