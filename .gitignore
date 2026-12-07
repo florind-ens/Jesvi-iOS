@@ -133,3 +133,16 @@ docs/research/
 /tools/cellular/telephonyd/out/
 /tools/oslogq/oslogq
 /userland/var/root/Library/Lockdown/
+
+# fork setup (s20-port): agent notes, the tracker skill, the debug CLI
+!/AGENTS.md
+!/CLAUDE.md
+!/.claude/
+/.claude/*
+!/.claude/skills/
+/tools/s20ctl/target/
+# tracker: the CLI and its offline queue stay outside the repo; keys never in a tracked file
+.env
+.env.*
+cli.mjs
+TRACKER_QUEUE.md
