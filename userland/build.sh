@@ -144,7 +144,7 @@ INJECT=${INJECT-"/redwood/lib/libredwood.dylib backboardd containermanagerd cont
 /redwood/lib/libredwood-eagl.dylib ${EAGL_APPS-AngryBirdsSpace Leos_fortune SwordGame}
 /var/jb/redwood/lib/libredwood-calls.dylib callservicesd
 /var/jb/usr/lib/libredwood-metalon.dylib PhotosPosterProvider GradientPosterExtension EmojiPosterExtension
-/var/jb/usr/lib/libredwood-duet.dylib duetexpertd
+/redwood/lib/libredwood-duet.dylib duetexpertd
 /redwood/lib/libredwood-mis.dylib misd sharingd
 /redwood/lib/libredwood-mgcell.dylib Preferences
 /redwood/lib/libredwood-airplay.dylib mediaserverd
@@ -402,6 +402,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# Files on the HFS+ data volume: target only its daemon and local provider.
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood-files.dylib -lobjc -lsandbox \
 			-o obj/libredwood-files.dylib src/inject_files.c
+		# duetexpertd (the wallpaper gallery) without the MobileAsset data vault this kernel cannot make
+		$DYN -dynamiclib -install_name /redwood/lib/libredwood-duet.dylib -o obj/libredwood-duet.dylib src/inject_duet.c
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood-finder.dylib \
 			-F "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework CoreFoundation -framework MobileActivation \
 			-o obj/libredwood-finder.dylib src/inject_finder.c
@@ -629,6 +631,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libredwood-app.dylib ] && cp obj/libredwood-app.dylib root/lib/
 	[ -f obj/libredwood-tweaks.dylib ] && cp obj/libredwood-tweaks.dylib root/lib/
 	[ -f obj/libredwood-files.dylib ] && cp obj/libredwood-files.dylib root/lib/
+	[ -f obj/libredwood-duet.dylib ] && cp obj/libredwood-duet.dylib root/lib/
 	[ -f obj/libredwood-finder.dylib ] && cp obj/libredwood-finder.dylib root/lib/
 	[ -f obj/libredwood-mis.dylib ] && cp obj/libredwood-mis.dylib root/lib/
 	[ -f obj/libredwood-mgcell.dylib ] && cp obj/libredwood-mgcell.dylib root/lib/

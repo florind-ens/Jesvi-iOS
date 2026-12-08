@@ -242,8 +242,8 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'Blue
 # duetexpertd is let through again (B, 2026-11-14): it fills the wallpaper gallery ("Add New Wallpaper",
 # com.apple.proactive.FaceSuggestions.xpc; without it PosterBoard aborts on a nil gallery). It starts on demand
 # and sits idle; coreduetd, which asked for it without end, stays denied. It traps in
-# ATXEnableMobileAssetDataVault (a data vault this kernel cannot make): /var/jb/usr/lib/libredwood-duet.dylib
-# (inject list, build.sh) skips that call.
+# ATXEnableMobileAssetDataVault (a data vault this kernel cannot make): /redwood/lib/libredwood-duet.dylib
+# (src/inject_duet.c; inject list and build rule in build.sh) skips that call.
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())

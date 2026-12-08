@@ -90,10 +90,10 @@ leaves out. Without it the gallery is empty and PosterBoard aborts ("attempt to 
 - Started by hand: `/var/jb/redwood/com.apple.duetexpertd.plist` (from the image's `System/Library/xpc/launchd.plist`),
   `launchctl bootstrap system ...` (undo: `launchctl bootout system/com.apple.duetexpertd`). Lost at reboot.
 - It traps in `ATXEnableMobileAssetDataVault` (a data vault this kernel cannot make): `libredwood-duet.dylib`
-  (MSHookFunction, `/var/jb/usr/lib`, exec_inject `duetexpertd`) skips that call.
+  (`userland/src/inject_duet.c`, `/redwood/lib` in the image, exec_inject `duetexpertd`) makes that call return at once.
 - `libredwood-crashlog.dylib` (exec_inject any process): signal / uncaught exception / exit() backtrace to
   `/var/tmp/crash.<proc>.txt` -- how the trap above was found.
-- To make permanent: add com.apple.duetexpertd to the image's LaunchDaemons and the hook to the image.
+- Permanent: `userland/mkjobs.py` lets the job through and `userland/build.sh` builds the hook into the image.
 
 ## 5. Tools on the phone
 `/var/root/citest [image]`, `/var/root/mtlk`, `/var/root/air_run` (new build), `/var/root/rwpref`,
