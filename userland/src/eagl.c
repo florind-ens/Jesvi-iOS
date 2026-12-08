@@ -1762,7 +1762,13 @@ static const char table_fragment[] =
  *   What the filter does is CoreAnimation's software renderer's to say (tex_vibrant_color_matrix:
  *   the matrix over what is there, tex_color_matrix_4x4_bias, and tex_mix by the layer's alpha);
  *   the matrix arithmetic is also in the OpenGL ES renderer's own shaders, colorMatrix4x4Bias.
- *   What is there is read with EXT_shader_framebuffer_fetch.
+ *   What is there is read with EXT_shader_framebuffer_fetch. Its alpha is left as it was: the
+ *   App Library's folders have a matrix whose alpha is the luminance of what is behind, and
+ *   with that alpha written the screen had holes in it, half-clear where the folders were. The
+ *   panel takes no notice of the screen's alpha, so it did not show; but when an app opens from
+ *   there or closes back to it, CoreAnimation blurs the screen and puts the blur over it, and
+ *   through the blur the half-clear folders came out opaque and nearly white for the first
+ *   frames of the zoom.
  *
  *   "c4p" (20), the filter colorMatrix told that its input is premultiplied
  *   (inputPremultipliedValues): the matrix over the layer's pixels as they are. The clock's
@@ -1791,7 +1797,7 @@ static const char vibrant_fragment[] =
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
     "  s.a = clamp(s.a, 0., 1.);\n"
     "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n"
-    "  result = mix(behind, s, layer.a);\n"
+    "  result = vec4(mix(behind.rgb, s.rgb, layer.a), behind.a);\n"
     "}\n";
 static const char masking_fragment[] =
     "#version 300 es\n"
@@ -2610,7 +2616,7 @@ static const char group_over_fragment[] =
     "  s = s.r * colours[0] + s.g * colours[1] + s.b * colours[2] + s.a * colours[3] + colours[4];\n"
     "  s.a = clamp(s.a, 0., 1.);\n"
     "  s.rgb = clamp(s.rgb * s.a, 0., 1.);\n"
-    "  result = mix(behind, s, layer.a);\n"
+    "  result = vec4(mix(behind.rgb, s.rgb, layer.a), behind.a);\n"
     "}\n";
 static const char group_flat_fragment[] =
     "#version 300 es\n"
