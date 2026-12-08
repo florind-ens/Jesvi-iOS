@@ -100,6 +100,12 @@ leaves out. Without it the gallery is empty.
   `libredwood-pbimage.dylib` (`userland/src/inject_pbimage.m`, exec_inject `PosterBoard`) draws the picture by
   CoreGraphics while the process has no Metal device. Checked 2026-12-08 in a test program run under the name
   PosterBoard; in the real PosterBoard the hook loads, but nothing has asked it for a preview picture yet.
+- PosterBoard also ended with SIGBUS in ImageIO about 10 s after one start in three (seen after `killall backboardd`).
+  `-[PBFPosterSnapshotter _lock_storeImage:definition:error:]` saves a snapshot onto the file itself
+  (`-[PBUIImageEncoder saveImage:error:]`) and reads it back through a mapping; two snapshotters storing the same
+  `SNAPSHOT_GALLERY_HERO` file at once empty it under each other. The same library makes the save go to a file beside
+  the snapshot and renames it over it. Checked 2026-12-08: 8 UI restarts without a crash, two of them with two saves of
+  one file at once ("redwood: two saves of ... at once" in the log).
 - AegirPoster (Astronomy) aborted on "unsupported extended range format": ClockKitUI sets pixel format 555 on its
   layer, and the port's device says NO to `supportsExtendedXR10Formats` on purpose (those surfaces are plain BGRA here).
   `libredwood-xr10.dylib` (`userland/src/inject_xr10.c`, exec_inject `AegirPoster`) turns 550-555 into 80 / 81 in the

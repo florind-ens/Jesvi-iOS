@@ -1,5 +1,7 @@
 /*
- * libredwood-pbimage.dylib: PosterBoard's picture of a view, drawn without Metal (x1slte, 2026-12-08).
+ * libredwood-pbimage.dylib: two fixes for the pictures PosterBoard makes (x1slte, 2026-12-08).
+ *
+ * 1. Its picture of a view, drawn without Metal.
  *
  * PosterBoard ended with "-[__NSPlaceholderDictionary initWithObjects:forKeys:count:]: attempt to insert
  * nil object from objects[1]" when a wallpaper was opened in the picker. The dictionary is CARenderer's
@@ -14,15 +16,40 @@
  * layer, a filter) is missing from it; the picture is the home-screen preview, and PosterBoard goes on.
  * With a device the method is Apple's own again.
  *
+ * 2. Its snapshot files, replaced whole.
+ *
+ * PosterBoard ended with SIGBUS in ImageIO about ten seconds after one start in three. The thread is in
+ * -[PBFPosterSnapshotter _lock_storeImage:definition:error:]: it saves a snapshot with -[PBUIImageEncoder
+ * saveImage:error:] (CGImageDestinationCreateWithURL on the file itself, which empties the file and then
+ * fills it) and reads it back through a mapping of the file (CPBitmapCreateMappedDataFromPath). Two
+ * snapshotters that store the same file at the same time meet there: the second one's save empties the
+ * file under the first one's mapping, and the first one's read of it faults. Two threads doing just that
+ * in a test program fault within a few dozen rounds; on separate files they never do.
+ *
+ * The save now goes to a file of its own beside the snapshot and is renamed over it. A mapping made
+ * before the rename keeps the file it was made of, whole, and one made after it sees the new one.
+ *
  * Loaded through kern.exec_inject (the inject list in userland/build.sh: "/redwood/lib/libredwood-pbimage.dylib PosterBoard").
  */
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <objc/runtime.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <unistd.h>
 
 #define FRAMEWORK "/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard"
+#define PAPERBOARDUI "/System/Library/PrivateFrameworks/PaperBoardUI.framework/PaperBoardUI"
+
+/* what this file uses of PBUIImageEncoder */
+@protocol RedwoodImageEncoder
+- (instancetype)initWithURL:(NSURL *)url format:(id)format;
+- (NSURL *)url;
+- (id)format;
+@end
 
 typedef UIImage *(*pbimage_method)(id, SEL, UIView *);
 
@@ -80,6 +107,86 @@ pbimage_own_method(Class class, SEL selector)
 	return found;
 }
 
+typedef id (*pbimage_save)(id, SEL, CGImageRef, NSError **);
+
+static pbimage_save save_original;
+
+/* -[PBUIImageEncoder saveImage:error:]: the same save, into a file beside the snapshot, then renamed over it */
+static id
+pbimage_save_image(id<RedwoodImageEncoder> self, SEL _cmd, CGImageRef image, NSError **error)
+{
+	static _Atomic unsigned serial;
+	static _Atomic int said;
+	static NSMutableSet *storing;
+	static dispatch_once_t once;
+	NSURL *url = [self url], *beside;
+	NSString *path;
+	BOOL shared;
+	id<RedwoodImageEncoder> twin;
+	id result;
+
+	if (![url isKindOfClass:[NSURL class]] || !url.isFileURL || url.lastPathComponent.length == 0) {
+		return save_original(self, _cmd, image, error);
+	}
+	beside = [url.URLByDeletingLastPathComponent URLByAppendingPathComponent:
+	    [NSString stringWithFormat:@".redwood-%d-%u-%@", (int)getpid(), atomic_fetch_add(&serial, 1), url.lastPathComponent]];
+	twin = [(id<RedwoodImageEncoder>)[object_getClass(self) alloc] initWithURL:beside format:[self format]];
+	if (beside == nil || twin == nil) {
+		return save_original(self, _cmd, image, error);
+	}
+	dispatch_once(&once, ^{
+		storing = [NSMutableSet new];
+	});
+	path = url.path;
+	@synchronized(storing) {
+		shared = [storing containsObject:path];
+		if (!shared) {
+			[storing addObject:path];
+		}
+	}
+	if (shared && atomic_fetch_add(&said, 1) == 0) {
+		NSLog(@"redwood: two saves of %@ at once: each one replaces the file whole", url.lastPathComponent);
+	}
+	result = save_original(twin, _cmd, image, error);
+	if (result != nil && rename(beside.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+		}
+		result = nil;
+	}
+	if (result == nil) {
+		(void)unlink(beside.fileSystemRepresentation);
+	}
+	if (!shared) {
+		@synchronized(storing) {
+			[storing removeObject:path];
+		}
+	}
+	if (result == twin) {
+		return self;
+	}
+	return [result isEqual:beside] ? url : result;
+}
+
+static void
+pbimage_hook_save(void)
+{
+	SEL selector = sel_registerName("saveImage:error:");
+	Class class;
+	Method method;
+
+	(void)dlopen(PAPERBOARDUI, RTLD_LAZY);
+	class = objc_getClass("PBUIImageEncoder");
+	method = class != Nil ? pbimage_own_method(class, selector) : NULL;
+	if (method == NULL || method_getNumberOfArguments(method) != 4 || method_getTypeEncoding(method)[0] != '@' ||
+	    ![class instancesRespondToSelector:@selector(initWithURL:format:)] || ![class instancesRespondToSelector:@selector(url)] ||
+	    ![class instancesRespondToSelector:@selector(format)]) {
+		NSLog(@"redwood: PBUIImageEncoder is not as expected here, its saves are left alone");
+		return;
+	}
+	save_original = (pbimage_save)method_setImplementation(method, (IMP)pbimage_save_image);
+}
+
 __attribute__((constructor))
 static void
 pbimage_start(void)
@@ -106,4 +213,5 @@ pbimage_start(void)
 	if (original == NULL) {
 		NSLog(@"redwood: no _imageForView: in PosterBoard.framework, nothing changed");
 	}
+	pbimage_hook_save();
 }
