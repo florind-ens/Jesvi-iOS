@@ -16,7 +16,7 @@ The following features are reported for the **S20 LTE**.
 
 | Area | Status on S20 LTE |
 |---|---|
-| Display | QHD/FHD+ @ 60/120 Hz,  True Tone, auto-brightness and AOD |
+| Display | QHD/FHD+ @ 60/120 Hz, auto-brightness and AOD |
 | Graphics | Metal acceleration on Mali-G77 and OpenGL ES through Mesa |
 | Cellular | LTE data, VoLTE calls and carrier SMS |
 | Connectivity | Dual-band Wi-Fi, Bluetooth, BL-Audio and Hotspot, USB |

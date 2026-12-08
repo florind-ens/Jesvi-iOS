@@ -1,4 +1,4 @@
-# Adaptive brightness and optional software warmth
+# Adaptive brightness
 
 ## Status (2026-11-08)
 
@@ -7,10 +7,8 @@ The first port-side automatic controller was verified on the phone: about
 then dimmed again. CoreBrightness and driver targets agreed. Auto-Brightness
 OFF stopped automatic writes, and the user confirmed manual slider operation.
 
-The newer adaptive policy, lower-overhead monitor and optional software True Tone
-approximation are built and host-checked. Their final device validation is still
-pending because the phone became unreachable over USB and Wi-Fi. The warmth is
-OFF by default. Do not describe those new features as device-verified yet.
+The newer adaptive policy and lower-overhead monitor are built and host-checked. Their final device validation is still
+pending because the phone became unreachable over USB and Wi-Fi. Do not describe those new features as device-verified yet.
 
 ## Adaptive behavior
 
@@ -71,25 +69,14 @@ for every sample. Stop the dashboard when measuring the phone's idle power.
 These are scheduling/design bounds; phone CPU/power measurements remain pending
 for this adaptive build.
 
-## Optional software True Tone approximation
+## True Tone (removed 2026-12-08)
 
-The native True Tone availability/enabled queries and toggle on 20F66 are bridged
-on the exact `CBColorModuleiOS` methods, with implementation-address checks. The
-setting is stored as `SoftwareTrueToneEnabled` in `com.redwood.display`.
-It is independent of Auto-Brightness and OFF by default.
-
-ON requests `fb.warm 1`: a static DQE gamma LUT in the Samsung display pipeline,
-with approximate channel gains R=100%, G=98%, B=94%. This is optional fixed mild
-warmth, not a claimed ambient color measurement or sensor-based True Tone. It
-adds no rendering pass. OFF (`fb.warm 0`) restores the saved LUT, DQE control,
-image size and data path; mode-size updates are handled while enabled. Panel
-factory gamma/AOR data and power-off fade are not modified. Power-on fade stays
-disabled. The warmth is deferred while the display is off or changing modes.
-
-Register definitions/layout come from Samsung's Exynos9830 dpu30 `regs-dqe.h`,
-`regs-decon.h` and `dqe_reg_start()` in the local reference kernel. Actual neutral/
-warm appearance, native toggle visibility and exact restoration still need the
-connected-device test; compilation alone does not establish those results.
+The S20 has no front colour sensor that iOS can use, so there is no real True Tone. An earlier build bridged
+the native toggle (`CBColorModuleiOS` copyPropertyForKey:/setProperty:forKey:) to a fixed mild warmth
+(`fb.warm 1`: Samsung DQE colour cube, R100% / G98% / B94%). It never followed the room's light, so the bridge
+was removed from `inject.c` and Settings no longer offers True Tone. The kernel's `fb.warm` debug command and
+`kern.redwood.display_warmth` sysctl remain for testing; the stale `SoftwareTrueToneEnabled` preference in
+`com.redwood.display` is ignored.
 
 ## Native sensor integration and evidence
 

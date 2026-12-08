@@ -776,7 +776,7 @@ this file is the changelog; "Open" lists what a release must mention as known is
 - OpenGL ES games work only when named in build.sh `EAGL_APPS` (executable name); others still use iOS's
   GL-on-Metal and show black. ES 1 (fixed function) games are not covered. PVRTC textures are not decoded yet.
 - Proximity is registered/enabled but near/far operation is not verified; raw diagnostics are available through `shub.prox`.
-- True Tone is a fixed mild warmth approximation, not an ambient colour measurement. User can disable it normally.
+- No True Tone: there is no usable front colour sensor, so Settings does not offer it (the fixed-warmth stand-in was removed 2026-12-08).
 - CoreMotion raw gyro samples work; the combined device-motion/attitude stream still returns no samples.
 - The screen timeout is our stand-in (backboardd), not iOS's own idle timer: native fix is TASKS R1b.
 - Mic: the kernel's diagnostic peak counter reads full scale on every capture although recorded files do not clip (only

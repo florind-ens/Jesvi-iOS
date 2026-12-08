@@ -639,8 +639,6 @@ automatic_brightness_thread(__unused void *arg)
 			gate_at = now;
 			enabled = automatic_boolean(client, CFSTR("DisplayBrightnessAuto"));
 			bool on = automatic_boolean(client, CFSTR("DisplayOn"));
-			extern void redwood_software_tone_update(bool);
-			redwood_software_tone_update(on);
 			if (!enabled || !on) {
 				active = false;
 				sent = -1;

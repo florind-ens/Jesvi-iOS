@@ -738,87 +738,12 @@ my_mitigate_harmony(id self, SEL selector, id arg)
 	return orig_mitigate_harmony(self, selector, arg);
 }
 
+/* No True Tone: the phone has no front colour sensor, so CoreBrightness's colour module is left stock and
+ * Settings does not offer the option. (The earlier toggle only switched a fixed DQE warmth; the kernel's
+ * fb.warm / kern.redwood.display_warmth remain for testing.) */
+
 /* Installed from the sensors thread right before the light service is made (not at start-up: walking every class
  * there hung backboardd); only CoreBrightness's own classes are looked at (objc_copyClassNamesForImage). */
-/* Optional software-only True Tone approximation. The native toggle controls a
- * mild fixed warmth, not a claimed color-sensor measurement. DQE applies the
- * channel gains once; no per-frame rendering or polling of the GPU is needed. */
-static CFTypeRef (*tone_original_copy)(id, SEL, CFStringRef);
-static BOOL (*tone_original_set)(id, SEL, CFTypeRef, CFStringRef);
-static bool tone_enabled;
-
-static CFTypeRef
-tone_copy(id self, SEL selector, CFStringRef key)
-{
-	if (key && (CFEqual(key, CFSTR("ColorAdaptationAvailable")) ||
-	    CFEqual(key, CFSTR("SupportsAmbientColorAdaptation")))) return CFRetain(kCFBooleanTrue);
-	if (key && CFEqual(key, CFSTR("ColorAdaptationEnabled")))
-		return CFRetain(__atomic_load_n(&tone_enabled, __ATOMIC_RELAXED) ? kCFBooleanTrue : kCFBooleanFalse);
-	CFTypeRef original = tone_original_copy(self, selector, key);
-	if (key && CFEqual(key, CFSTR("SupportedColorFX"))) {
-		CFMutableDictionaryRef result = original && CFGetTypeID(original) == CFDictionaryGetTypeID() ?
-		    CFDictionaryCreateMutableCopy(NULL, 0, original) : CFDictionaryCreateMutable(NULL, 0,
-		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		if (result) CFDictionarySetValue(result, CFSTR("SupportsAmbientColorAdaptation"), kCFBooleanTrue);
-		if (original) CFRelease(original);
-		return result;
-	}
-	return original;
-}
-
-static BOOL
-tone_set(id self, SEL selector, CFTypeRef value, CFStringRef key)
-{
-	if (key && CFEqual(key, CFSTR("ColorAdaptationEnabled")) && value) {
-		bool enabled;
-		if (CFGetTypeID(value) == CFBooleanGetTypeID()) enabled = CFBooleanGetValue(value);
-		else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
-			int n = 0; if (!CFNumberGetValue(value, kCFNumberIntType, &n)) return NO; enabled = n != 0;
-		} else return NO;
-		__atomic_store_n(&tone_enabled, enabled, __ATOMIC_RELAXED);
-		CFPreferencesSetAppValue(CFSTR("SoftwareTrueToneEnabled"), enabled ? kCFBooleanTrue : kCFBooleanFalse,
-		    CFSTR("com.redwood.display"));
-		CFPreferencesAppSynchronize(CFSTR("com.redwood.display"));
-		/* This module has no sendNotificationForKey:withValue: method.
-		 * The setter's reply and copyPropertyForKey: report our state. */
-		say("redwood: software True Tone approximation %s\n", enabled ? "on" : "off");
-		return YES;
-	}
-	return tone_original_set(self, selector, value, key);
-}
-
-static void
-software_tone_fix(void)
-{
-	if (tone_original_copy) return;
-	Class cls = objc_getClass("CBColorModuleiOS");
-	Method copy = cls ? class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:")) : NULL;
-	Method set = cls ? class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:")) : NULL;
-	if (!copy || !set || (uintptr_t)method_getImplementation(copy) != 0x1aefc12c8UL + slide ||
-	    (uintptr_t)method_getImplementation(set) != 0x1aefa9a34UL + slide) {
-		say("redwood: software True Tone: unexpected CoreBrightness methods; left alone\n"); return;
-	}
-	CFPropertyListRef pref = CFPreferencesCopyAppValue(CFSTR("SoftwareTrueToneEnabled"), CFSTR("com.redwood.display"));
-	tone_enabled = pref && CFGetTypeID(pref) == CFBooleanGetTypeID() && CFBooleanGetValue(pref);
-	if (pref) CFRelease(pref);
-	tone_original_copy = (void *)method_getImplementation(copy);
-	tone_original_set = (void *)method_getImplementation(set);
-	method_setImplementation(copy, (IMP)tone_copy);
-	method_setImplementation(set, (IMP)tone_set);
-	say("redwood: software True Tone: native toggle bridged to optional DQE warmth\n");
-}
-
-void redwood_software_tone_update(bool display_on);
-void
-redwood_software_tone_update(bool display_on)
-{
-	static int applied = -1;
-	int wanted = __atomic_load_n(&tone_enabled, __ATOMIC_RELAXED) ? 1 : 0;
-	if (!tone_original_copy || !display_on || applied == wanted) return;
-	if (sysctlbyname("kern.redwood.display_warmth", NULL, NULL, &wanted, sizeof(wanted)) == 0)
-		applied = wanted;
-}
-
 static void brightness_registry_fix(void);
 void redwood_brightness_guard(void);
 void
@@ -833,7 +758,6 @@ redwood_brightness_guard(void)
 		return;
 	}
 	brightness_registry_fix();
-	software_tone_fix();
 	names = objc_copyClassNamesForImage(image, &count);
 	for (unsigned i = 0; names != NULL && i < count; i++) {
 		Class cls = objc_getClass(names[i]);
