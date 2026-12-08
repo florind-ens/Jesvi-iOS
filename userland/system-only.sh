@@ -27,6 +27,17 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 		sysroot/System/Library/LaunchAngels sysroot/System/Library/xpc/launchd.plist
 	ln -s /redwood/LaunchDaemons sysroot/System/Library/LaunchDaemons
 	mkdir -p sysroot/redwood sysroot/sbin
+	# Data Detectors picks its pattern file by the user's languages and region: DDScannerCreate asks its bundle for
+	# com.apple.datadetectorscore.cache.full.default, .europe, .easterneurope, .asia or .middleeast, and 16.5's image
+	# has the default one alone. With the region India it asked for .asia, found nothing and gave up (POSIX error 22);
+	# suggestd, which throws on that (DDScannerCreationError), aborted whenever it harvested (2026-12-08). The other
+	# four names lead to the one file there is.
+	DDC=System/Library/PrivateFrameworks/DataDetectorsCore.framework/com.apple.datadetectorscore.cache.full
+	if [ -f sysroot/$DDC.default.system ]; then
+		for region in europe easterneurope asia middleeast; do
+			[ -e sysroot/$DDC.$region.system ] || ln -s com.apple.datadetectorscore.cache.full.default.system sysroot/$DDC.$region.system
+		done
+	else echo "build.sh: no $DDC.default.system in the iOS root: Data Detectors will find no patterns" >&2; fi
 	# where the kernel mounts the iOS root container off the phone's flash (boot-arg apfs_volume=):
 	# iOS has no /System/Volumes, and nothing can make a directory in this image once it is built
 	mkdir -p sysroot/System/Volumes/iOS
