@@ -366,6 +366,12 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-install_name /redwood/lib/libredwood-alwayson.dylib -framework Foundation -framework UIKit -framework QuartzCore \
 			-F "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework Preferences \
 			-o obj/libredwood-alwayson.dylib ../tools/aod/alwayson.m ../tools/aod/settings.m
+		# Settings > Display & Brightness > ProMotion and Developer > Show FPS (docs/devices/x1slte/display.md): two
+		# tweaks of the package manager's prefix, seeded into its TweakInject below
+		$DYN -fobjc-arc -fblocks -dynamiclib -install_name /var/jb/usr/lib/TweakInject/RedwoodProMotion.dylib \
+			-framework Foundation -framework UIKit -o obj/RedwoodProMotion.dylib src/promotion_settings.m
+		$DYN -fobjc-arc -fblocks -dynamiclib -install_name /var/jb/usr/lib/TweakInject/RedwoodFPS.dylib \
+			-framework Foundation -framework UIKit -framework QuartzCore -o obj/RedwoodFPS.dylib src/fps_overlay.m
 		$DYN -fobjc-arc -fblocks -framework Foundation -framework IOKit \
 			-o obj/aod-preview ../tools/aod/control.m
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
@@ -527,6 +533,14 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			printf '644\t0\t0\t/private/var/jb/usr/lib/TweakInject/%s.plist\t/seed/%s.plist\n' $x $x >> root/etc/seed.list
 	done
 	printf '755\t0\t0\t/private/var/jb/redwood/callservicesd\t/System/Library/Redwood/Phone/callservicesd\n' >> root/etc/seed.list
+	# the ProMotion and Show FPS switches in Settings (built above; a PREBUILT tree without them goes without)
+	for x in RedwoodProMotion RedwoodFPS; do
+		if [ -f obj/$x.dylib ]; then
+			cp obj/$x.dylib root/seed/$x.dylib; cp ../tools/display/$x.plist root/seed/$x.plist
+			printf '755\t0\t0\t/private/var/jb/usr/lib/TweakInject/%s.dylib\t/seed/%s.dylib\n' $x $x >> root/etc/seed.list
+			printf '644\t0\t0\t/private/var/jb/usr/lib/TweakInject/%s.plist\t/seed/%s.plist\n' $x $x >> root/etc/seed.list
+		else echo "build.sh: obj/$x.dylib missing: a fresh phone will have no $x switch in Settings" >&2; fi
+	done
 	[ -f obj/lpmd ] && cp obj/lpmd root/bin/
 	[ -f obj/softkeybag-init ] && cp obj/softkeybag-init root/bin/
 	[ -f obj/redwood-motiond ] && cp obj/redwood-motiond root/bin/

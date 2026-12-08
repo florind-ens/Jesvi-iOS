@@ -185,7 +185,9 @@ Where it lives:
 - Build and install without an image: `tools/display/build-promotion.sh` (Mac), `tools/display/install-promotion.sh`.
 - Shell: `promotionctl [on|off]`, `promotionctl fps [on|off]`, `fbfps [seconds]`, `linkhz [seconds]` (in `/var/jb/usr/bin`).
 
-Not done: a fresh install gets neither tweak (they are not in `userland/build.sh`'s seed list).
+A fresh or wiped phone gets both tweaks from the image: `userland/build.sh` builds them and puts them on its seed list,
+and init copies them into `/var/jb/usr/lib/TweakInject` when they are not there (a newer copy put there by hand is
+kept). They load only where the package manager's tweak loader is installed, as the SMS and cellular tweaks.
 
 ## Live switch
 
