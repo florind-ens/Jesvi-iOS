@@ -34,6 +34,7 @@
 #include <mach/vm_param.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 
 #include "MiniIOSurface.h"
 
@@ -275,6 +276,24 @@ struct mali_buffer {
 	uint32_t                seed;           /* the surface's when it was last pushed out of the cache */
 	uint64_t                fence;          /* the last job that names it */
 };
+
+/*
+ * (2026-12-08) A surface in the display pool (fb_scaler: the frames the panel's DMA reads, 5 MB each) is memory
+ * outside XNU's and is mapped write-combined wherever it is mapped: in the kernel (MiniIOSurface.cpp, poolMap),
+ * in the programs that hold the surface (its createMappingInTask for a client) and in the GPU's clients
+ * (clientMemoryForType below). No processor cache ever holds a line of it, so pushing it out of the cache before
+ * a job did nothing, and cost a dc civac for each of its 80 000 lines: 70 to 176 us of every submit that named a
+ * frame whose seed had moved, which is every frame the window server draws (measured 2026-12-08; ~20 us without).
+ * Such a surface is no longer pushed; the barrier that sends write-combined writes to memory stays. Every other
+ * surface is pushed as before. kern.redwood_mali_pool_push=1: as before for these too (to compare, or if a
+ * cached mapping of pool memory is ever added); kern.redwood_mali_pool_skipped counts the pushes left out.
+ */
+static uint32_t gMaliPoolPush;
+static uint64_t gMaliPoolSkipped;
+SYSCTL_UINT(_kern, OID_AUTO, redwood_mali_pool_push, CTLFLAG_RW | CTLFLAG_LOCKED, &gMaliPoolPush, 0,
+    "1: display-pool surfaces are pushed out of the processor's cache before a GPU job, as before 2026-12-08");
+SYSCTL_QUAD(_kern, OID_AUTO, redwood_mali_pool_skipped, CTLFLAG_RD | CTLFLAG_LOCKED, &gMaliPoolSkipped,
+    "cache pushes of display-pool surfaces left out");
 
 /* A buffer given back while the GPU may still use it: kept until its job is done. */
 struct mali_left {
@@ -747,7 +766,11 @@ RedwoodMaliUserClient::submit(struct drm_panfrost_submit * request, size_t size)
 
 			if (seed != b->seed || b->fence == 0) {
 				b->seed = seed;
-				redwood_mali_to_memory(b->kernel, b->size);
+				if (b->surface->poolSlot < 0 || gMaliPoolPush) {
+					redwood_mali_to_memory(b->kernel, b->size);
+				} else {
+					gMaliPoolSkipped++;      /* (write-combined everywhere: nothing of it is in a cache) */
+				}
 			}
 		}
 	}
