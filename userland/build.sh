@@ -896,6 +896,12 @@ for tuned in ../fw-camera/com.qti.tuned.redwood_*.bin; do
 	mkdir -p root/fw
 	../tools/camtuning.py "$tuned" "root/fw/camera-$sensor.isp" >/dev/null
 done
+# ... and the S20 rear main's colour tuning when the vendor files gave none: without it the picture has no colour
+# matrix at all (grey). tools/camera/make-s20-tuning.py says where its numbers come from.
+if [ "${DEVICE:-x1slte}" = x1slte ] && [ ! -f root/fw/camera-s5khm2sd.isp ]; then
+	mkdir -p root/fw
+	python3 ../tools/camera/make-s20-tuning.py root/fw/camera-s5khm2sd.isp
+fi
 # ... and with ADSP=1 the image of the audio DSP, from the same place into ../fw-audio (bsd/dev/redwood_adsp.c):
 # adsp.mdt and adsp.b02 to adsp.b36, 20 MB. Only when asked for: beside GL=1 the payload would be more than the 64 MB
 # the loader takes.

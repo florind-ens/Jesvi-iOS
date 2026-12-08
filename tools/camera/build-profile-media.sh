@@ -25,11 +25,15 @@ clang -arch arm64 -target arm64-apple-ios16.5 -isysroot "$camera_sdk" -O2 \
   -I src -include "$artifact_dir/experimental-symbols.h" -c "$artifact_dir/experimental-device.c" -o "$artifact_dir/experimental-device.o"
 clang -arch arm64 -target arm64-apple-ios16.5 -isysroot "$camera_sdk" -O2 \
   -I src -include "$artifact_dir/experimental-symbols.h" -c src/camera_isp.c -o "$artifact_dir/experimental-isp.o"
+# Portrait's preview: a software rotation where its Preview Scaler fails (src/portrait_preview.m)
+clang -arch arm64 -target arm64-apple-ios16.5 -isysroot "$camera_sdk" -O2 -fobjc-arc \
+  -c src/portrait_preview.m -o "$artifact_dir/portrait-preview.o"
 clang -arch arm64 -target arm64-apple-ios16.5 -isysroot "$camera_sdk" -O2 "$camera_define" \
   -I"$camera_h264/codec/api" -dynamiclib -install_name "$camera_name" \
   -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface \
-  -framework VideoToolbox -lobjc -lc++ -o "$artifact_dir/libredwood-media-dev.dylib" \
+  -framework VideoToolbox -framework Foundation -lobjc -lc++ -o "$artifact_dir/libredwood-media-dev.dylib" \
   src/inject_media.c src/h264_encoder.c "$artifact_dir/original-device.o" "$artifact_dir/original-isp.o" \
-  "$artifact_dir/experimental-device.o" "$artifact_dir/experimental-isp.o" "$camera_h264/libopenh264.a"
+  "$artifact_dir/experimental-device.o" "$artifact_dir/experimental-isp.o" "$artifact_dir/portrait-preview.o" \
+  "$camera_h264/libopenh264.a"
 "$camera_ldid" -S "$artifact_dir/libredwood-media-dev.dylib"
 shasum -a 256 "$artifact_dir/libredwood-media-dev.dylib"
