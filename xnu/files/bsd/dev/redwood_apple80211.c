@@ -862,11 +862,14 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 		said++;
 		printf("apple80211: the station says: %s, %d\n", event == REDWOOD_STA_POWER ? "power" : event == REDWOOD_STA_SCAN_DONE ?
 		    "a scan is over" : event == REDWOOD_STA_JOIN_DONE ? "a join is over" : event == REDWOOD_STA_AP ? "our access point" :
-		    "the link", status);
+		    event == REDWOOD_STA_ROAMED ? "another access point of the network" : "the link", status);
 	}
 	switch (event) {
 	case REDWOOD_STA_POWER:
 		post(EVENT_POWER_CHANGED, NULL, 0);
+		break;
+	case REDWOOD_STA_ROAMED:        /* the same network through another access point: the link never went down */
+		post(EVENT_BSSID_CHANGED, NULL, 0);
 		break;
 	case REDWOOD_STA_SCAN_DONE:
 		lck_mtx_lock(&apple80211_lock);

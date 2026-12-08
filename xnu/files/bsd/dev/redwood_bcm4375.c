@@ -198,6 +198,7 @@ static const uint16_t ring_item_len_pre7[RINGS] = { 40, 32, 24, 16, 32 };
 #define E_DISASSOC              11
 #define E_DISASSOC_IND          12
 #define E_LINK                  16
+#define E_ROAM                  19              /* the firmware moved to another access point of the network (or tried) */
 #define E_PSK_SUP               46
 #define E_IF                    54
 #define E_ESCAN_RESULT          69
@@ -347,6 +348,10 @@ static thread_t ioctl_owner, eapol_owner;
 static LCK_MTX_DECLARE(eapol_lock, &bcm_lck_grp);      /* one thread at a time answers the handshake */
 static bool tx_raw(const uint8_t *frame, size_t length, unsigned *slot_out);
 static int key_install(const uint8_t *key, unsigned length, unsigned index, const uint8_t *peer, const uint8_t *rsc);
+static volatile bool roam_on;           /* a handshake with the access point the firmware roamed to is under way */
+static unsigned roam_events_said;
+static bool roam_begin(const uint8_t *from);
+static void roam_done(void);
 static struct redwood_sta_state sta_state;
 
 /* ------------------------------------------------------------------------ */
@@ -1175,6 +1180,12 @@ event(const uint8_t *frame, uint32_t len)
 	}
 	if (events_seen <= 200) {
 		blog("event %u status %u reason %u flags %#x, %u bytes", type, status, reason, flags, datalen);
+	} else if ((type == E_LINK || type == E_ROAM || type == E_ASSOC || type == E_REASSOC || type == E_AUTH || type == E_DEAUTH ||
+	    type == E_DEAUTH_IND || type == E_DISASSOC || type == E_DISASSOC_IND || type == E_SET_SSID) && roam_events_said < 600) {
+		/* (later on: what a roam or a lost network is made of, so that a walk between two access points can be read) */
+		roam_events_said++;
+		blog("event %u status %u reason %u flags %#x, about %02x:%02x:%02x:%02x:%02x:%02x", type, status, reason, flags,
+		    frame[48], frame[49], frame[50], frame[51], frame[52], frame[53]);
 	}
 }
 
@@ -1347,6 +1358,19 @@ static unsigned bcm_poll(void);
  */
 static void ap_eapol(const uint8_t *frame, unsigned length);
 
+/* Message 1 of a four-way handshake: a pairwise key message that asks for an answer and is not signed (lx_wpa.c). */
+static bool
+eapol_first(const uint8_t *frame, unsigned length)
+{
+	unsigned info;
+
+	if (length < 14 + 7 || frame[14 + 1] != 3 || frame[14 + 4] != 2) {
+		return false;
+	}
+	info = (unsigned)frame[14 + 5] << 8 | frame[14 + 6];
+	return (info & (0x0008 | 0x0080 | 0x0100)) == (0x0008 | 0x0080);       /* pairwise, ack, no MIC */
+}
+
 static void
 eapol_handle(void)
 {
@@ -1377,6 +1401,10 @@ eapol_handle(void)
 		}
 		if (!wpa_on || length <= 14) {
 			continue;
+		}
+		/* a handshake started by an access point other than the one the keys were made with: roam_begin() */
+		if (wpa_done && eapol_first(frame, length) && memcmp(frame + 6, wpa.peer, 6) != 0) {
+			(void)roam_begin(frame + 6);
 		}
 		what = lx_wpa_message(&wpa, frame + 14, length - 14, reply + 14, &reply_length, &why);
 		blog("wpa: a key message of %u bytes: %s%s%s", length - 14, what == LX_WPA_ANSWER ? "message 1, answered" :
@@ -1417,6 +1445,9 @@ eapol_handle(void)
 			blog("wpa: pairwise key %d, group key %u (%u bytes) %d", e1, wpa.group_index, wpa.group_length, e2);
 			if (e1 == 0 && e2 == 0) {
 				wpa_done = true;
+				if (roam_on) {
+					roam_done();
+				}
 			} else {
 				wpa_why = "the firmware refused a key";
 				wpa_failed = true;
@@ -1992,7 +2023,7 @@ setup(void)
 {
 	uint32_t version = 0, one = 1, scan_ver[2] = { 0, 0 };
 	static const uint8_t wanted[] = { E_SET_SSID, E_AUTH, E_DEAUTH, E_DEAUTH_IND, E_ASSOC, E_REASSOC, E_DISASSOC,
-		                          E_DISASSOC_IND, E_LINK, E_PSK_SUP, E_IF, E_ESCAN_RESULT };
+		                          E_DISASSOC_IND, E_LINK, E_ROAM, E_PSK_SUP, E_IF, E_ESCAN_RESULT };
 	uint8_t mask[16];
 	int err;
 
@@ -2434,6 +2465,69 @@ joined_bss_from_firmware(void)
 	}
 }
 
+/*
+ * Roaming (2026-12-08). The firmware moves to a stronger access point of the same network by itself
+ * ("roam_off" reads 0 on this firmware, 18.41.117) and says so, at most, with events nothing here acted on.
+ * The access point it moved to then starts a four-way handshake of its own; its message 1 used to be
+ * answered with keys made from the old access point's address and the old counter, so the signature was
+ * wrong, the new access point gave up on the phone, and the network was lost and joined again from nothing.
+ *
+ * Now a message 1 from an address other than the one the keys were made with is a roam when the firmware
+ * says that address is the access point it is on: the handshake starts over for it (its address, a new
+ * nonce, no counter yet), and when its keys are in the firmware the station's state takes the new access
+ * point's address, channel and signal, and wifid is told the BSSID changed. A message 1 from anywhere
+ * else is answered as before (and refused by whoever sent it).
+ *
+ * Not seen on a phone yet: which events the firmware sends around a roam. One that reads as the link going
+ * down (E_LINK without the flag, a DEAUTH or DISASSOC for the old access point) still ends in "the network
+ * is lost"; event() keeps logging those after its first 200 so that a walk between two access points shows it.
+ */
+static bool
+roam_begin(const uint8_t *from)
+{
+	uint8_t bssid[6] = { 0 };
+	int err = ioctl(WLC_GET_BSSID, bssid, sizeof(bssid), sizeof(bssid));
+
+	if (err != 0 || memcmp(bssid, from, 6) != 0) {
+		blog("roam: message 1 from %02x:%02x:%02x:%02x:%02x:%02x, and the firmware is on %02x:%02x:%02x:%02x:%02x:%02x (%d): "
+		    "not a roam", from[0], from[1], from[2], from[3], from[4], from[5], bssid[0], bssid[1], bssid[2], bssid[3],
+		    bssid[4], bssid[5], err);
+		return false;
+	}
+	blog("roam: the firmware moved from %02x:%02x:%02x:%02x:%02x:%02x to %02x:%02x:%02x:%02x:%02x:%02x: a new handshake",
+	    wpa.peer[0], wpa.peer[1], wpa.peer[2], wpa.peer[3], wpa.peer[4], wpa.peer[5], from[0], from[1], from[2], from[3],
+	    from[4], from[5]);
+	memcpy(wpa.peer, from, 6);
+	read_random(wpa.own_nonce, sizeof(wpa.own_nonce));
+	wpa.have_keys = 0;
+	wpa.replay_known = 0;
+	roam_on = true;
+	return true;
+}
+
+/* The new access point's keys are in the firmware: the station's state is the new access point's, and wifid hears of it. */
+static void
+roam_done(void)
+{
+	bool joined;
+
+	roam_on = false;
+	joined_bss_from_firmware();
+	memcpy(join_bss.bssid, wpa.peer, 6);
+	lck_spin_lock(&state_lock);
+	joined = sta_state.phase == REDWOOD_STA_JOINED;
+	if (joined) {
+		sta_state.bss = join_bss;
+	}
+	lck_spin_unlock(&state_lock);
+	if (joined) {
+		wifi_rssi_now = join_bss.rssi;
+		blog("roam: on %02x:%02x:%02x:%02x:%02x:%02x now (%d dBm, %u MHz)", wpa.peer[0], wpa.peer[1], wpa.peer[2],
+		    wpa.peer[3], wpa.peer[4], wpa.peer[5], join_bss.rssi, join_bss.frequency);
+		redwood_sta_roamed();
+	}
+}
+
 /* brcmf_msgbuf_flowring_create_worker() [msgbuf]588: flow ring 0 (ring 2), towards the access point */
 static bool
 flow_create(const uint8_t *da)
@@ -2712,6 +2806,7 @@ sta_join(const struct redwood_sta_join *what)
 		eapol_n = 0;
 		lck_spin_unlock(&state_lock);
 		wpa_done = wpa_failed = false;
+		roam_on = false;
 		wpa_why = NULL;
 		wpa_rsn_length = 0;
 		wpa_on = true;

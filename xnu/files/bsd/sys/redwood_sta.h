@@ -104,12 +104,14 @@ enum redwood_sta_event {
 	REDWOOD_STA_LINK,                       /* status: 1 a network is joined, 0 it has been left when asked,
 	                                         * an errno: it was lost (the access point showed us the door) */
 	REDWOOD_STA_AP,                         /* status: 1 our access point is up, 0 it is down, an errno: it did not start */
+	REDWOOD_STA_ROAMED,                     /* still joined, to another access point of the same network (the state has it) */
 };
 
 #ifdef KERNEL
 /* ---- the station side ---- */
 void     redwood_sta_attach(const struct redwood_sta_ops *ops);         /* NULL: it is going away (waits for a call under way) */
 void     redwood_sta_lost(int error);                                   /* the network joined is gone by itself */
+void     redwood_sta_roamed(void);                                      /* ... or is now reached through another access point */
 
 /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
 bool     redwood_sta_present(void);

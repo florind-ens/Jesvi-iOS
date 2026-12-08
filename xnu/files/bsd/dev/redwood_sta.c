@@ -250,6 +250,12 @@ redwood_sta_lost(int error)
 	redwood_apple80211_event(REDWOOD_STA_LINK, error != 0 ? error : ECONNRESET);
 }
 
+void
+redwood_sta_roamed(void)
+{
+	redwood_apple80211_event(REDWOOD_STA_ROAMED, 1);
+}
+
 /* ---- who wants a network ------------------------------------------------------------------------------- */
 
 bool
