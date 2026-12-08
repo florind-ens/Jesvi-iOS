@@ -1589,6 +1589,7 @@ control_center_fades(const char *arguments)
 /* The status bar's cellular icon from the S20's modem (src/cell_sb.h) */
 #include "cell_sb.h"
 #include "statusbar_shift.h"
+#include "promotion.h"          /* QuartzCore's ProMotion gate with the ProMotion switch on */
 #include "phone_dial.h"
 #include "hotspot_sb.h"
 
@@ -1671,6 +1672,7 @@ redwood_springboard_init(void)
 		});
 		return;
 	}
+	promotion_client(1);            /* QuartzCore's ProMotion gate, before anything here makes it ask */
 	/*
 	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
 	 * (/var/jb/usr/lib/TweakLoader.dylib) reads /var/jb/usr/lib/TweakInject and opens the tweaks
