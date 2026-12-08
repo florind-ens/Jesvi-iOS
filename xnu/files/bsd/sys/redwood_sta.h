@@ -120,6 +120,8 @@ int      redwood_sta_ask_join(const struct redwood_sta_join *what);
 int      redwood_sta_ask_join_standing(const struct redwood_sta_join *what);
 int      redwood_sta_ask_leave(void);
 int      redwood_sta_ask_ap(const struct redwood_sta_ap *what);          /* NULL: stop it */
+int      redwood_sta_ask_country(const char *code);                     /* two letters; EOPNOTSUPP: the radio's driver has no way */
+void     redwood_sta_country_handler(int (*set)(const char *code));     /* the radio's driver: how (once, at its start) */
 bool     redwood_sta_busy(void);                                        /* something asked for is not over yet */
 bool     redwood_sta_powered(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */

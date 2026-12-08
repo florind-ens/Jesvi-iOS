@@ -747,6 +747,35 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		snprintf(said, said_size, " (power: %s)", asked.state[0] ? "on" : "off");
 		return redwood_sta_ask_power(asked.state[0] != 0);
 	}
+	case 51: {
+		/*
+		 * The country (2026-12-08): wifid's "Attempting to set locale to <RO>", refused until now and tried again
+		 * every 1 to 30 seconds for the whole run. Apple's layout is a version and the letters (struct
+		 * apple80211_country_code_data: uint32_t version; uint8_t cc[3]). Anything that is not two letters or
+		 * digits is turned down here; whether the radio takes the country is its driver's to say (EOPNOTSUPP while
+		 * kern.redwood.wifi_country is 0, which is the same answer as before).
+		 */
+		struct {
+			uint32_t version;
+			char code[4];
+		} asked = { 0 };
+		uint32_t length = request->req_len < sizeof(asked) ? request->req_len : (uint32_t)sizeof(asked);
+		int error;
+
+		if (length < 6 || (error = copyin(request->req_data, &asked, length)) != 0) {
+			return length < 6 ? EINVAL : error;
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			char c = asked.code[i];
+
+			if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+				return EINVAL;
+			}
+		}
+		asked.code[2] = asked.code[3] = 0;
+		snprintf(said, said_size, " (country: %s)", asked.code);
+		return redwood_sta_ask_country(asked.code);
+	}
 	case 10:
 		return set_scan(request, said, said_size);
 	case 25:

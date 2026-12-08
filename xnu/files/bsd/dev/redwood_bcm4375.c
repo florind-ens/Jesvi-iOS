@@ -3117,6 +3117,46 @@ link_transmit(mbuf_t packet, size_t length)
 
 static int sta_ap(const struct redwood_sta_ap *what);
 
+/*
+ * The country (2026-12-08): wifid's "set locale" (Apple80211 COUNTRY_CODE) as the firmware's "country" iovar --
+ * a country_abbrev[4], a revision and a ccode[4] (brcmfmac's struct brcmf_fil_country_le; Samsung's dhd,
+ * wldev_set_country(): revision -1, the firmware's own for that country, where its table has none). The CLM
+ * loaded at the start is what knows the countries: one it does not know is refused by the firmware and nothing
+ * changes. NOT TRIED ON A PHONE when written, and a wrong regulatory domain can cost the 5 GHz channels or the
+ * link, so it is off as built: kern.redwood.wifi_country=1 turns it on for the run (0: refused as before).
+ */
+static int wifi_country_on;
+SYSCTL_INT(_kern_redwood, OID_AUTO, wifi_country, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_country_on, 0,
+    "1: wifid's country goes to the firmware (\"country\" iovar); 0: refused");
+
+static int
+sta_country(const char *code)
+{
+	struct {
+		char abbrev[4];
+		int32_t rev;
+		char ccode[4];
+	} c, now;
+	int err, got;
+
+	if (!wifi_country_on) {
+		return EOPNOTSUPP;
+	}
+	if (ap_on) {
+		return EBUSY;          /* the chip is an access point (Personal Hotspot) */
+	}
+	bzero(&c, sizeof(c));
+	c.abbrev[0] = c.ccode[0] = code[0];
+	c.abbrev[1] = c.ccode[1] = code[1];
+	c.rev = -1;
+	err = iovar(true, "country", &c, sizeof(c));
+	bzero(&now, sizeof(now));
+	got = iovar(false, "country", &now, sizeof(now));
+	blog("country %.2s: set %d; the firmware now has (get %d) \"%.3s\" revision %d, code \"%.3s\"", code, err, got,
+	    now.abbrev, (int)now.rev, now.ccode);
+	return err == 0 ? 0 : EIO;
+}
+
 static struct redwood_sta_ops bcm_ops = {
 	.power = sta_power,
 	.scan = sta_scan,
@@ -3152,6 +3192,7 @@ service_start(void)
 		blog("W6 FAIL: en0 is someone else's already");
 		return;
 	}
+	redwood_sta_country_handler(sta_country);
 	redwood_sta_attach(&bcm_ops);
 	blog("W6: en0 is the BCM4375, and the station iOS's Wi-Fi side asks (scan, join, leave)");
 	bzero(&what, sizeof(what));

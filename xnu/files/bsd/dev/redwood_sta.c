@@ -258,6 +258,44 @@ redwood_sta_present(void)
 	return sta_ops != NULL;
 }
 
+/*
+ * The country the radio works in (2026-12-08; Apple80211 COUNTRY_CODE, wifid's "set locale"). Not a member of
+ * redwood_sta_ops, whose layout another radio's object may have been built with: the driver that can names its
+ * function here. Called on the asking thread, counted like a read so that a radio going away waits for it.
+ */
+static int (*sta_country)(const char *code);
+
+void
+redwood_sta_country_handler(int (*set)(const char *code))
+{
+	lck_mtx_lock(&sta_lock);
+	sta_country = set;
+	lck_mtx_unlock(&sta_lock);
+}
+
+int
+redwood_sta_ask_country(const char *code)
+{
+	int (*set)(const char *code);
+	int error;
+
+	lck_mtx_lock(&sta_lock);
+	set = sta_ops != NULL ? sta_country : NULL;
+	if (set != NULL) {
+		sta_reads++;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (set == NULL) {
+		return EOPNOTSUPP;
+	}
+	error = set(code);
+	lck_mtx_lock(&sta_lock);
+	sta_reads--;
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_calls);
+	return error;
+}
+
 bool
 redwood_sta_powered(void)
 {
