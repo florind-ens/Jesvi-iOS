@@ -120,6 +120,37 @@ Open: the icon-building cost per page; the per-frame CPU of CoreAnimation's GL p
 (redraws the layered poster while the phone moves) costs frames while scrolling (`HomePosterMotionEnabled` in
 `com.redwood.motion` turns it off live).
 
+## ProMotion switch and Show FPS (2026-12-08)
+
+Two switches in Settings, both saved in `com.redwood.display` (user mobile):
+
+| Switch | Key (absent) | What it does |
+| --- | --- | --- |
+| Display & Brightness > ProMotion | `ProMotion` (on) | On: iOS draws up to 120 frames a second. Off: 60. Asks first, then the Home Screen restarts (a respring, ~15 s). Only shown in the 120 Hz panel modes (`fb_mode` 1/3). |
+| Developer > Show FPS | `ShowFPS` (off) | A counter under the left of the status bar: `112 / 120` = frames the display showed in the last second / the rate iOS runs at. Live, no restart. |
+
+Off does not change the panel: it keeps scanning 120 times a second (a mode change is a boot-time `fb_mode`), each
+frame shown for two scans. What changes is CoreAnimation's frame clock in backboardd (`CA_HEARTBEAT_RATE` 60 instead
+of 120), so the window server, every app's display links and `UIScreen.maximumFramesPerSecond` are at 60. QuartzCore
+reads that once at its start, hence the restart. Measured on the phone with `linkhz`: off `CADisplay.refreshRate`
+0.016667 s and 61 display-link ticks a second, on 0.008333 s and 121. iOS's own Limit Frame Rate
+(`-[CAWindowServerDisplay setAccessibilityFrameRateLimitEnabled:]`) would be live, but only acts on a display that
+CoreAnimation knows as a ProMotion panel (flag 0x10 at display +0x220), which this one is not.
+
+Where it lives:
+
+- `userland/src/promotion_settings.m` -> `RedwoodProMotion.dylib` (TweakInject, Preferences): both switches.
+- `userland/src/fps_overlay.m` -> `RedwoodFPS.dylib` (TweakInject, SpringBoard): the counter. It counts changes of the
+  display driver's shown surface (`kern.redwood_fb_shown_sid`), so it is what reached the panel, whoever drew it.
+- `userland/src/promotion.h`: the window server's half, `promotion_start()` in `inject.c` (libredwood, in the image).
+  For a phone whose image does not have that yet: `tools/display/promotion_server.c` ->
+  `RedwoodProMotionServer.dylib` on `kern.exec_inject` for backboardd, which a reboot drops
+  (`tools/display/install-promotion.sh` puts it back).
+- Build and install without an image: `tools/display/build-promotion.sh` (Mac), `tools/display/install-promotion.sh`.
+- Shell: `promotionctl [on|off]`, `promotionctl fps [on|off]`, `fbfps [seconds]`, `linkhz [seconds]` (in `/var/jb/usr/bin`).
+
+Not done: a fresh install gets neither tweak (they are not in `userland/build.sh`'s seed list).
+
 ## Live switch
 
 `rwsys kern.redwood.poke "fb.mode"` reads counters without changing mode.
