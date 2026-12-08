@@ -1339,6 +1339,72 @@ micros(uint64_t absolute)
 	return absolute * timebase.numer / timebase.denom / 1000;
 }
 
+/*
+ * Tap to Wake with the display off (TOUCH_MODE_WAKE). Picking the phone up grips its curved edges,
+ * and every finger down used to press the lock button: lifting it woke it, as if Raise to Wake were
+ * on. A tap now has to land away from the side edges and the ends, stay the only finger, barely
+ * move, and lift within TAP_WAKE_MS; its lift is what wakes the display. Nothing of it reaches
+ * the event system.
+ */
+#define TAP_WAKE_SIDE   0.08            /* of the width, each side: the curved glass a hand holds */
+#define TAP_WAKE_ENDS   0.04            /* of the height, top and bottom */
+#define TAP_WAKE_SLOP_X 0.05            /* of the width: about 3 mm */
+#define TAP_WAKE_SLOP_Y 0.025           /* of the height: about 4 mm */
+#define TAP_WAKE_MS     400
+
+static struct {
+	uint32_t down;                  /* the fingers down while the display is off */
+	int finger;                     /* the finger whose tap may wake it, -1 none */
+	const char *spoiled;            /* why it will not (NULL: it may) */
+	uint64_t at;
+	uint32_t x, y;
+} tap = { .finger = -1 };
+
+static bool
+tap_wakes(const struct redwood_touch *t)
+{
+	static unsigned said;
+	uint32_t bit = 1u << (t->finger & 31);
+	const char *why;
+	uint64_t ms;
+
+	if (t->type == REDWOOD_TOUCH_DOWN) {
+		if (tap.down != 0) {
+			tap.spoiled = "two fingers";
+		} else {
+			tap.finger = (int)t->finger;
+			tap.at = t->time;
+			tap.x = t->x;
+			tap.y = t->y;
+			tap.spoiled = t->x < TAP_WAKE_SIDE * 65535 || t->x > (1 - TAP_WAKE_SIDE) * 65535 ||
+			    t->y < TAP_WAKE_ENDS * 65535 || t->y > (1 - TAP_WAKE_ENDS) * 65535 ? "an edge" : NULL;
+		}
+		tap.down |= bit;
+		return false;
+	}
+	if ((int)t->finger != tap.finger) {
+		if (t->type == REDWOOD_TOUCH_UP) {
+			tap.down &= ~bit;
+		}
+		return false;
+	}
+	if ((double)(t->x > tap.x ? t->x - tap.x : tap.x - t->x) > TAP_WAKE_SLOP_X * 65535 ||
+	    (double)(t->y > tap.y ? t->y - tap.y : tap.y - t->y) > TAP_WAKE_SLOP_Y * 65535) {
+		tap.spoiled = tap.spoiled ? tap.spoiled : "moved";
+	}
+	if (t->type != REDWOOD_TOUCH_UP) {
+		return false;
+	}
+	tap.down &= ~bit;
+	tap.finger = -1;
+	ms = (micros(t->time) - micros(tap.at)) / 1000;
+	why = tap.spoiled ? tap.spoiled : ms > TAP_WAKE_MS ? "held" : NULL;
+	if (said++ < 200) {
+		say("redwood: input: tap to wake: %s (%llu ms)\n", why ? why : "wakes", (unsigned long long)ms);
+	}
+	return why == NULL;
+}
+
 static void *
 input_thread(__unused void *arg)
 {
@@ -1346,7 +1412,7 @@ input_thread(__unused void *arg)
 	IOHIDEventSystemClientRef client = NULL;
 	IOHIDServiceClientRef screen = NULL, buttons = NULL;
 	struct redwood_touch t;
-	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
+	unsigned count = 0;
 	int device;
 
 	pthread_setname_np("redwood input");
@@ -1420,22 +1486,24 @@ input_thread(__unused void *arg)
 			if (buttons != NULL) {
 				send_button(buttons, &t);
 			}
-		} else if (t.type == REDWOOD_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
+		} else if ((touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL &&
+		    !(t.finger < MAX_FINGERS && fingers[t.finger].touching)) {
 			/*
-			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
-			 * press it for the finger, and keep the rest of this touch to ourselves.
+			 * The display is off and a tap is to wake it (tap_wakes() above). The lock button is
+			 * what wakes it here. (A finger already down when the display went off still ends
+			 * through send_touch below.)
 			 */
-			struct redwood_touch press = { .time = t.time, .type = REDWOOD_BUTTON_DOWN, .finger = REDWOOD_BUTTON_LOCK };
+			if (tap_wakes(&t)) {
+				struct redwood_touch press = { .time = t.time, .type = REDWOOD_BUTTON_DOWN, .finger = REDWOOD_BUTTON_LOCK };
 
-			send_button(buttons, &press);
-			press.type = REDWOOD_BUTTON_UP;
-			send_button(buttons, &press);
-			waking |= 1u << (t.finger & 31);
-		} else if (waking & (1u << (t.finger & 31))) {
-			if (t.type == REDWOOD_TOUCH_UP) {
-				waking &= ~(1u << (t.finger & 31));
+				send_button(buttons, &press);
+				press.type = REDWOOD_BUTTON_UP;
+				send_button(buttons, &press);
 			}
 		} else {
+			/* the display is on: forget the touches of its display-off time */
+			tap.down = 0;
+			tap.finger = -1;
 			send_touch(screen, &t);
 			if (touch_latency) {
 				say("tl: i %u posted %llu read %llu sent %llu\n", t.type, micros(t.time), micros(read_at),
