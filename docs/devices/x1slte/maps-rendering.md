@@ -148,6 +148,10 @@ CAMetalLayer format; WeatherPoster traps in CoreFoundation's CFRelease(NULL),
 with WeatherUI/QuartzCore frames. These background extensions restarted during
 wallpaper prewarming. Temporary diagnostic injection and discovery changes were
 restored. Do not claim the wallpaper extensions or every Metal application work.
+
+2026-12-08: the AegirPoster abort is handled by `libredwood-xr10.dylib` (wallpaper-metal.md, section 4). WeatherPoster
+was not looked at.
+
 The source/build change is accepted for the verified Maps/Photos/UI behavior.
 The prebuilt kernel retains the previously committed bounded GNSS hub-poll fix;
 its source ancestry is required alongside this graphics change. New uncommitted

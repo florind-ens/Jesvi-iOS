@@ -86,7 +86,7 @@ poster chosen in Photos / Settings shows. While a picture is in the folder it wi
 ## 4. Wallpaper gallery ("Add New Wallpaper", Settings previews)
 
 The gallery is filled by `duetexpertd` (`com.apple.proactive.FaceSuggestions.xpc`), which the port's launch list
-leaves out. Without it the gallery is empty and PosterBoard aborts ("attempt to insert nil object from objects[1]").
+leaves out. Without it the gallery is empty.
 - Started by hand: `/var/jb/redwood/com.apple.duetexpertd.plist` (from the image's `System/Library/xpc/launchd.plist`),
   `launchctl bootstrap system ...` (undo: `launchctl bootout system/com.apple.duetexpertd`). Lost at reboot.
 - It traps in `ATXEnableMobileAssetDataVault` (a data vault this kernel cannot make): `libredwood-duet.dylib`
@@ -94,6 +94,17 @@ leaves out. Without it the gallery is empty and PosterBoard aborts ("attempt to 
 - `libredwood-crashlog.dylib` (exec_inject any process): signal / uncaught exception / exit() backtrace to
   `/var/tmp/crash.<proc>.txt` -- how the trap above was found.
 - Permanent: `userland/mkjobs.py` lets the job through and `userland/build.sh` builds the hook into the image.
+- PosterBoard's "attempt to insert nil object from objects[1]" abort is not the empty gallery.
+  `-[PBFHomeScreenPreviewImageBuilder _imageForView:]` renders the view into a Metal texture, and PosterBoard is on the
+  kernel's legacy-renderer list (`redwood_graphics_policy.h`), so it has no Metal device and its command queue is nil.
+  `libredwood-pbimage.dylib` (`userland/src/inject_pbimage.m`, exec_inject `PosterBoard`) draws the picture by
+  CoreGraphics while the process has no Metal device. Checked 2026-12-08 in a test program run under the name
+  PosterBoard; in the real PosterBoard the hook loads, but nothing has asked it for a preview picture yet.
+- AegirPoster (Astronomy) aborted on "unsupported extended range format": ClockKitUI sets pixel format 555 on its
+  layer, and the port's device says NO to `supportsExtendedXR10Formats` on purpose (those surfaces are plain BGRA here).
+  `libredwood-xr10.dylib` (`userland/src/inject_xr10.c`, exec_inject `AegirPoster`) turns 550-555 into 80 / 81 in the
+  layer, pipeline and texture-descriptor setters. Checked 2026-12-08 on the real process: drawables, 12 frames, then a
+  normal suspend.
 
 ## 5. Tools on the phone
 `/var/root/citest [image]`, `/var/root/mtlk`, `/var/root/air_run` (new build), `/var/root/rwpref`,

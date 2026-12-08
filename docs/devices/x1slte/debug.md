@@ -58,5 +58,6 @@ string sysctls only).
 - `libredwood-metaloff` is not in the boot inject list: its IORegistry hooks were the common factor of two stack overflows
   (mediaserverd SIGBUS at its guard page, CollectionsPoster with metalon). Add it live only while `metal_props on`.
 - Open: progressd still crash-loops when something starts it on demand (seen 40 min into a boot) although mkjobs denies
-  its job; PosterBoard "insert nil object" crashes (gallery data) -- load `libredwood-crashlog.dylib` into PosterBoard
-  via exec_inject to get the stack.
+  its job.
+- PosterBoard "insert nil object" crashes: not gallery data. Its home-screen preview picture needs a Metal device, which
+  the process does not have; `libredwood-pbimage.dylib` draws it by CoreGraphics (wallpaper-metal.md, section 4).

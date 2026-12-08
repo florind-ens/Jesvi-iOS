@@ -145,6 +145,8 @@ INJECT=${INJECT-"/redwood/lib/libredwood.dylib backboardd containermanagerd cont
 /var/jb/redwood/lib/libredwood-calls.dylib callservicesd
 /var/jb/usr/lib/libredwood-metalon.dylib PhotosPosterProvider GradientPosterExtension EmojiPosterExtension
 /redwood/lib/libredwood-duet.dylib duetexpertd
+/redwood/lib/libredwood-xr10.dylib AegirPoster
+/redwood/lib/libredwood-pbimage.dylib PosterBoard
 /redwood/lib/libredwood-mis.dylib misd sharingd
 /redwood/lib/libredwood-mgcell.dylib Preferences
 /redwood/lib/libredwood-airplay.dylib mediaserverd
@@ -404,6 +406,10 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-o obj/libredwood-files.dylib src/inject_files.c
 		# duetexpertd (the wallpaper gallery) without the MobileAsset data vault this kernel cannot make
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood-duet.dylib -o obj/libredwood-duet.dylib src/inject_duet.c
+		# AegirPoster (the Astronomy wallpaper): extended-range layer formats asked for as ordinary BGRA
+		$DYN -dynamiclib -install_name /redwood/lib/libredwood-xr10.dylib -lobjc -o obj/libredwood-xr10.dylib src/inject_xr10.c
+		# PosterBoard: its home-screen preview picture drawn by CoreGraphics while the process has no Metal device
+		$DYN -fobjc-arc -dynamiclib -install_name /redwood/lib/libredwood-pbimage.dylib -framework UIKit -framework QuartzCore -framework Metal -framework Foundation -framework CoreGraphics -o obj/libredwood-pbimage.dylib src/inject_pbimage.m
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood-finder.dylib \
 			-F "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework CoreFoundation -framework MobileActivation \
 			-o obj/libredwood-finder.dylib src/inject_finder.c
@@ -632,6 +638,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libredwood-tweaks.dylib ] && cp obj/libredwood-tweaks.dylib root/lib/
 	[ -f obj/libredwood-files.dylib ] && cp obj/libredwood-files.dylib root/lib/
 	[ -f obj/libredwood-duet.dylib ] && cp obj/libredwood-duet.dylib root/lib/
+	[ -f obj/libredwood-xr10.dylib ] && cp obj/libredwood-xr10.dylib root/lib/
+	[ -f obj/libredwood-pbimage.dylib ] && cp obj/libredwood-pbimage.dylib root/lib/
 	[ -f obj/libredwood-finder.dylib ] && cp obj/libredwood-finder.dylib root/lib/
 	[ -f obj/libredwood-mis.dylib ] && cp obj/libredwood-mis.dylib root/lib/
 	[ -f obj/libredwood-mgcell.dylib ] && cp obj/libredwood-mgcell.dylib root/lib/
