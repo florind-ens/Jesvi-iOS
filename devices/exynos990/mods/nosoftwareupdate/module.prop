@@ -1,0 +1,3 @@
+id=nosoftwareupdate
+name=No Software Update row
+description=Removes Settings > General > Software Update, which cannot work on this port (no OTA for the image)
