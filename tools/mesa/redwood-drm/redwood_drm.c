@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 
 #include <IOKit/IOKitLib.h>
 
@@ -181,6 +182,9 @@ call(unsigned number, void *data, size_t size)
 	}
 }
 
+static void prime_forget(uint32_t handle);
+static int prime_describe(struct redwood_drm_surface *surface);
+
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
@@ -200,6 +204,7 @@ drmIoctl(int fd, unsigned long request, void *arg)
 			if (handle != 0 && handle <= MALI_HANDLES) {
 				__atomic_store_n(&mali_own[handle], 0, __ATOMIC_RELEASE);
 			}
+			prime_forget(handle);
 		}
 	}
 	if (panfrost && number == PANFROST_SUBMIT && mali_completed != NULL && size <= sizeof(((struct submit_ex *)0)->request)) {
@@ -311,6 +316,9 @@ redwood_drm_surface(int fd, struct redwood_drm_surface *surface)
 	int error;
 
 	(void)fd;
+	if (prime_describe(surface)) {
+		return 0;
+	}
 	surface->handle = REDWOOD_GPU_DESCRIBE;
 	error = call(REDWOOD_GPU_SURFACE, surface, sizeof(*surface));
 	if (error != 0) {
@@ -353,16 +361,63 @@ drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
 	return 0;
 }
 
+/*
+ * An IOSurface's buffer, remembered (2026-12-08): the kernel gives a surface the same buffer for as long as the
+ * buffer lives (RedwoodMali.cpp surfaceBuffer(), which also keeps the surface, so its number is not given to
+ * another), and the window server imports every surface it draws with again every frame -- each an IOKit round
+ * trip of ~40 us. Asked once now, until the buffer is closed (GEM_CLOSE forgets it).
+ */
+#define PRIME_SLOTS     1024
+static struct { uint32_t surface, handle; struct redwood_drm_surface described; } prime_cache[PRIME_SLOTS];
+static pthread_mutex_t prime_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* What a surface is like, from its import while that buffer lives (the import answers the same fields). */
+static int
+prime_describe(struct redwood_drm_surface *surface)
+{
+	unsigned slot = (surface->surface * 2654435761u) % PRIME_SLOTS;
+	int hit = 0;
+
+	pthread_mutex_lock(&prime_lock);
+	if (surface->surface != 0 && prime_cache[slot].surface == surface->surface && prime_cache[slot].handle != 0) {
+		*surface = prime_cache[slot].described;
+		surface->handle = 0;
+		hit = 1;
+	}
+	pthread_mutex_unlock(&prime_lock);
+	return hit;
+}
+
+static void
+prime_forget(uint32_t handle)
+{
+	pthread_mutex_lock(&prime_lock);
+	for (unsigned i = 0; i < PRIME_SLOTS; i++) {
+		if (prime_cache[i].handle == handle) {
+			prime_cache[i].surface = prime_cache[i].handle = 0;
+		}
+	}
+	pthread_mutex_unlock(&prime_lock);
+}
+
 int
 drmPrimeFDToHandle(int fd, int surface, uint32_t *handle)
 {
 	struct redwood_drm_surface request = { .surface = (uint32_t)surface };
+	unsigned slot = ((uint32_t)surface * 2654435761u) % PRIME_SLOTS;
 	int error;
 
 	if (((uint32_t)surface & REDWOOD_PRIME_LOCAL) != 0) {
 		*handle = (uint32_t)surface & ~REDWOOD_PRIME_LOCAL;
 		return 0;
 	}
+	pthread_mutex_lock(&prime_lock);
+	if (surface != 0 && prime_cache[slot].surface == (uint32_t)surface && prime_cache[slot].handle != 0) {
+		*handle = prime_cache[slot].handle;
+		pthread_mutex_unlock(&prime_lock);
+		return 0;
+	}
+	pthread_mutex_unlock(&prime_lock);
 	error = call(REDWOOD_GPU_SURFACE, &request, sizeof(request));
 	(void)fd;
 	if (error != 0) {
@@ -370,6 +425,13 @@ drmPrimeFDToHandle(int fd, int surface, uint32_t *handle)
 		return -1;
 	}
 	*handle = request.handle;
+	if (panfrost && surface != 0 && request.handle != 0) {
+		pthread_mutex_lock(&prime_lock);
+		prime_cache[slot].surface = (uint32_t)surface;
+		prime_cache[slot].handle = request.handle;
+		prime_cache[slot].described = request;
+		pthread_mutex_unlock(&prime_lock);
+	}
 	return 0;
 }
 
@@ -534,6 +596,7 @@ drmCloseBufferHandle(int fd, uint32_t handle)
 	struct drm_gem_close c = { .handle = handle };
 
 	(void)fd;
+	prime_forget(handle);
 	return fail(call(DRM_IOCTL_GEM_CLOSE & 0xff, &c, sizeof(c)));
 }
 

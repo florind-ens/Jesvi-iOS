@@ -58,7 +58,12 @@
  * vblur=2 paints such blurs by their masks instead (see vblur_on), glframes=1 writes a line for
  * every frame (see frame_end()).
  */
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
@@ -650,6 +655,48 @@ surface_shared(struct eagl *e, struct image *image)
  * a frame, when the texture is about to be drawn with, the memory is added up, and copied again
  * if the sum has changed.
  */
+/*
+ * What a surface's memory adds up to (surface_changed()), at the speed memory is read: sixteen 32-bit lanes, each a
+ * polynomial of its words (sum * odd + word), so any one changed word changes the result, and the lanes do not wait
+ * for each other. (Was one 64-bit multiply chain, a word at a time: ~1 ms a frame of the window server's drawing
+ * thread on a full-screen surface, 2026-12-08.)
+ */
+static uint64_t
+surface_sum(const uint8_t *base, size_t size)
+{
+	uint64_t sum = size, word;
+	size_t at = 0;
+#if defined(__aarch64__)
+	const uint32x4_t k = vdupq_n_u32(0x9e3779b1u);
+	uint32x4_t a0 = vdupq_n_u32(1), a1 = vdupq_n_u32(2), a2 = vdupq_n_u32(3), a3 = vdupq_n_u32(4);
+
+	for (; at + 64 <= size; at += 64) {
+		a0 = vmlaq_u32(vld1q_u32((const uint32_t *)(base + at)), a0, k);
+		a1 = vmlaq_u32(vld1q_u32((const uint32_t *)(base + at + 16)), a1, k);
+		a2 = vmlaq_u32(vld1q_u32((const uint32_t *)(base + at + 32)), a2, k);
+		a3 = vmlaq_u32(vld1q_u32((const uint32_t *)(base + at + 48)), a3, k);
+	}
+	{
+		uint32_t lanes[16];
+
+		vst1q_u32(lanes, a0);
+		vst1q_u32(lanes + 4, a1);
+		vst1q_u32(lanes + 8, a2);
+		vst1q_u32(lanes + 12, a3);
+		for (unsigned i = 0; i < 16; i++) {
+			sum = (sum ^ lanes[i]) * 0x9e3779b97f4a7c15ull;
+			sum ^= sum >> 29;
+		}
+	}
+#endif
+	for (; at + 8 <= size; at += 8) {
+		memcpy(&word, base + at, 8);
+		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
+		sum ^= sum >> 29;
+	}
+	return sum;
+}
+
 static bool
 surface_changed(struct eagl *e, struct image *image)
 {
@@ -657,17 +704,22 @@ surface_changed(struct eagl *e, struct image *image)
 	size_t size = IOSurfaceGetBytesPerRow(surface) * (size_t)(image->height - 1) +
 	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-	uint64_t sum = size, word;
+	uint64_t sum;
 
 	if (image->looked == e->frames + 1 || base == NULL || IOSurfaceGetPlaneCount(surface) > 0) {
 		return false;
 	}
-	image->looked = e->frames + 1;
-	for (size_t at = 0; at + 8 <= size; at += 8) {
-		memcpy(&word, base + at, 8);
-		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
-		sum ^= sum >> 29;
+	/*
+	 * Memory of somebody's with a surface made around it (a picture: the home screen's icons, ~24 of them at
+	 * 180 x 180) is looked at every fourth frame, each in its own turn of the four: adding them all up every
+	 * frame was ~8% of the window server's drawing thread while an app closed (2026-12-08). A change is seen
+	 * within four frames (33 ms at 120 Hz).
+	 */
+	if (image->wrapped && ((e->frames + (unsigned)(image - e->images)) & 3) != 0) {
+		return false;
 	}
+	image->looked = e->frames + 1;
+	sum = surface_sum(base, size);
 	if (sum == image->sum) {
 		return false;
 	}
@@ -4068,6 +4120,42 @@ display_waits(void)
 	return waits;
 }
 
+/*
+ * IOSurfaceWrapClientImage: CoreAnimation asks for an IOSurface around a picture's own memory for every image layer it
+ * draws, every frame, and the kernel (iokit/Kernel/MiniIOSurface.cpp) has no such method (selector 6): each ask was a
+ * round trip into the kernel that failed, ~12 % of the drawing thread's time while the home screen's icons moved
+ * (2026-12-08, an app closing). It returns NULL here at once -- what the kernel's answer made of it anyway, so the
+ * picture goes the way it went before. Boot-arg glwrap=1: leave it be.
+ */
+static void
+no_client_image_wraps(void)
+{
+	static const uint32_t none[2] = { 0xd2800000, 0xd65f03c0 };   /* mov x0, #0; ret */
+	void (*invalidate)(void *, size_t) = (void (*)(void *, size_t))dlsym(RTLD_DEFAULT, "sys_icache_invalidate");
+	const char *names[] = { "IOSurfaceWrapClientImage", "IOSurfaceClientWrapClientImage" };
+
+	for (unsigned i = 0; i < 2; i++) {
+		uint32_t *code = (uint32_t *)dlsym(RTLD_DEFAULT, names[i]);
+		vm_address_t page;
+
+		if (code == NULL || invalidate == NULL) {
+			say("redwood-gl: %s not found: left as it is\n", names[i]);
+			continue;
+		}
+		page = (vm_address_t)code & ~(vm_address_t)(vm_page_size - 1);
+		if (((vm_address_t)code + sizeof(none) - 1) / vm_page_size != (vm_address_t)code / vm_page_size ||
+		    vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY) != KERN_SUCCESS) {
+			say("redwood-gl: %s cannot be changed: left as it is\n", names[i]);
+			continue;
+		}
+		memcpy(code, none, sizeof(none));
+		invalidate(code, sizeof(none));
+		vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+		say("redwood-gl: %s returns NULL at once (the kernel has no such method)\n", names[i]);
+	}
+}
+
 __attribute__((constructor)) static void
 install(void)
 {
@@ -4175,6 +4263,9 @@ install(void)
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
+		if (strstr(arguments, "glwrap=1") == NULL) {
+			no_client_image_wraps();
+		}
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;
 		}
