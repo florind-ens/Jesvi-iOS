@@ -1816,7 +1816,7 @@ camera_rear_by_default(void)
 }
 
 #include "statusbar_shift.h"
-#include "promotion.h"          /* Settings > Display & Brightness > ProMotion: the frame clock at 60 when off */
+#include "promotion.h"          /* Settings > Display & Brightness > ProMotion: 60, or iOS's own ProMotion when on */
 
 __attribute__((constructor))
 static void
@@ -1855,18 +1855,14 @@ redwood_init(void)
 		 * CoreAnimation's frame clock at the panel's rate (A, 2026-11-14). The driver publishes 120 Hz in TimingElements,
 		 * but the window server's own clock stayed at 60 (CADisplay.refreshRate 0.016667 asked from a process, with the
 		 * panel scanning 120): it went to 120 only with CA_HEARTBEAT_RATE=120 (docs/devices/x1slte/display.md, the FHD+/120
-		 * retest). fb_mode 1 and 3 run the panel at 120; caenv=CA_HEARTBEAT_RATE=N (below) overrides. With the
-		 * ProMotion switch off (src/promotion.h) promotion_start() has set 60 already, which this leaves alone.
+		 * retest). fb_mode 1 and 3 run the panel at 120; caenv=CA_HEARTBEAT_RATE=N (below) overrides. The ProMotion
+		 * switch (src/promotion.h) has set its own already, which this leaves alone: 60 when off, 240 with QuartzCore's
+		 * ProMotion gate when on. 120 is for when the gate could not be set.
 		 */
 		promotion_start();
-		if (getenv("CA_HEARTBEAT_RATE") == NULL && sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-			const char *mode = strstr(arguments, "fb_mode=");
-
-			if (mode != NULL && (mode == arguments || mode[-1] == ' ') && (mode[8] == '1' || mode[8] == '3') &&
-			    (mode[9] == ' ' || mode[9] == 0)) {
-				setenv("CA_HEARTBEAT_RATE", "120", 1);
-				say("redwood: CoreAnimation's frame clock at 120 a second (CA_HEARTBEAT_RATE, panel fb_mode %c)\n", mode[8]);
-			}
+		if (getenv("CA_HEARTBEAT_RATE") == NULL && promotion_panel_120()) {
+			setenv("CA_HEARTBEAT_RATE", "120", 1);
+			say("redwood: CoreAnimation's frame clock at 120 a second (CA_HEARTBEAT_RATE, a 120 Hz panel fb_mode)\n");
 		}
 		size = sizeof(arguments) - 1;
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "ca_vbl=1") != NULL) {
@@ -1914,6 +1910,7 @@ redwood_init(void)
 	} else {
 		redwood_coremotion_fixes();     /* every app (INJECT names their folders): CoreMotion without the SPU */
 		app_fps_unlock();               /* 120 Hz: the ProMotion opt-in QuartzCore looks for */
+		promotion_client(0);            /* QuartzCore's ProMotion gate where the window server has it */
 		statusbar_shift_start();        /* the status bar's left side (src/statusbar_shift.h) */
 	}
 }

@@ -126,26 +126,62 @@ Two switches in Settings, both saved in `com.redwood.display` (user mobile):
 
 | Switch | Key (absent) | What it does |
 | --- | --- | --- |
-| Display & Brightness > ProMotion | `ProMotion` (on) | On: iOS draws up to 120 frames a second. Off: 60. Asks first, then the Home Screen restarts (a respring, ~15 s). Only shown in the 120 Hz panel modes (`fb_mode` 1/3). |
+| Display & Brightness > ProMotion | `ProMotion` (on) | On: iOS runs the display as on a ProMotion iPhone, up to 120 frames a second (the gate below). Off: 60. Asks first, then the Home Screen restarts (a respring, ~15 s). Only shown in the 120 Hz panel modes (`fb_mode` 1/3). |
 | Developer > Show FPS | `ShowFPS` (off) | A counter under the left of the status bar: `112 / 120` = frames the display showed in the last second / the rate iOS runs at. Live, no restart. |
 
 Off does not change the panel: it keeps scanning 120 times a second (a mode change is a boot-time `fb_mode`), each
 frame shown for two scans. What changes is CoreAnimation's frame clock in backboardd (`CA_HEARTBEAT_RATE` 60 instead
 of 120), so the window server, every app's display links and `UIScreen.maximumFramesPerSecond` are at 60. QuartzCore
 reads that once at its start, hence the restart. Measured on the phone with `linkhz`: off `CADisplay.refreshRate`
-0.016667 s and 61 display-link ticks a second, on 0.008333 s and 121. iOS's own Limit Frame Rate
-(`-[CAWindowServerDisplay setAccessibilityFrameRateLimitEnabled:]`) would be live, but only acts on a display that
-CoreAnimation knows as a ProMotion panel (flag 0x10 at display +0x220), which this one is not.
+0.016667 s and 61 display-link ticks a second, on 0.008333 s and 121 (before the gate below).
+
+### The ProMotion gate (on)
+
+QuartzCore 20F66 treats a display as a ProMotion one only where MobileGestalt answers yes for
+`GdXjx1ixZYvN9Gg8iSf68A` (DeviceSupportsAPT); here it says no (`/redwood/bin/mg_test GdXjx1ixZYvN9Gg8iSf68A`), so
+iOS saw a 120 Hz iPhone X: display links got dividers of 120 (an 80 ask got 60, 48 got 40). QuartzCore asks once
+(dispatch_once, predicate 0x1e1f6afc0), keeps the answer in a byte (0x1e1f6a1a8) and reads it in the function
+0x1884c31a0 and a dozen inline copies; `CA_DISABLE_APT=1` clears it. With the switch on, `src/promotion.h` writes that
+byte and marks the once done in backboardd, SpringBoard and the apps, from libredwood's constructor, before QuartzCore
+asks (nothing of QuartzCore's is called there; the key string and the reader's first eight instructions are compared
+first, and a different QuartzCore is left alone).
+
+With the gate the window server's display gets flag 0x10 (+0x220) and a frame there lasts at least two ticks of the
+frame clock (virtual 0x1883a3d7c): ProMotion iPhones tick 240 times a second (rates 240/n: 120, 80, 60, 48, 40 ...).
+Measured (2026-12-08):
+
+| Window server | A client asking 80 / 120 / nothing | `UIScreen.maximumFramesPerSecond` |
+| --- | --- | --- |
+| no gate, clock 120 (before) | 60 / 120 / 120 | 120 |
+| gate, clock 120 | 60 / 60 / 60 | 60 |
+| gate, clock 240 (on) | 80 / 120 / 60 | 120 |
+
+So on = gate + `CA_HEARTBEAT_RATE=240` in backboardd. A client without the gate (an extension, a process outside the
+app folders) gets what it got before. A process with the gate is held to 60 unless its Info.plist has
+`CADisableMinimumFrameDurationOnPhone`: apps get it from `app_fps_unlock()` (as before), SpringBoard from
+`promotion_client()`. Without it SpringBoard's display links ticked 60 times a second and the Show FPS counter, sampling
+the shown surface on a link, read 6-20 while 45-90 frames a second reached the panel. With it: counter 66-80 for 55-88
+real in the same scroll (`fpsrec`, a clone of the counter's loop next to a tight-loop read). Apps cannot read the
+setting from their sandbox: backboardd keeps the gate's state in the notification `com.redwood.display.promotion.gate`
+(1 = on) and apps follow it. iOS's own Limit Frame Rate
+(`-[CAWindowServerDisplay setAccessibilityFrameRateLimitEnabled:]`) only acts on a display with flag 0x10, so with the
+gate it may now act (not tried). Not measured: the battery cost of the 240 clock.
+
+What the gate needed from the display was found by tracing QuartzCore: it reads `IOMFBDisplayRefresh`
+{`displayMinRefreshInterval`, `displayRefreshStepMachTime`} from the framebuffer (MiniIOMobileFramebuffer publishes
+neither), and the frame clock is `CA_HEARTBEAT_RATE`, else that step, else the minimum interval halved with flag 0x10.
+This display has no mode in the window server (+0x230 = -1), so the variable-refresh mode builder never applies.
 
 Where it lives:
 
 - `userland/src/promotion_settings.m` -> `RedwoodProMotion.dylib` (TweakInject, Preferences): both switches.
 - `userland/src/fps_overlay.m` -> `RedwoodFPS.dylib` (TweakInject, SpringBoard): the counter. It counts changes of the
   display driver's shown surface (`kern.redwood_fb_shown_sid`), so it is what reached the panel, whoever drew it.
-- `userland/src/promotion.h`: the window server's half, `promotion_start()` in `inject.c` (libredwood, in the image).
+- `userland/src/promotion.h`: the rest, in the image's libredwood: `promotion_start()` (backboardd) and
+  `promotion_client(0)` (apps) from `inject.c`, `promotion_client(1)` from `inject_sb.c` (SpringBoard).
   For a phone whose image does not have that yet: `tools/display/promotion_server.c` ->
-  `RedwoodProMotionServer.dylib` on `kern.exec_inject` for backboardd, which a reboot drops
-  (`tools/display/install-promotion.sh` puts it back).
+  `RedwoodProMotionServer.dylib` on `kern.exec_inject` for backboardd, SpringBoard and the app folders, which a
+  reboot drops (`tools/display/install-promotion.sh` puts it back).
 - Build and install without an image: `tools/display/build-promotion.sh` (Mac), `tools/display/install-promotion.sh`.
 - Shell: `promotionctl [on|off]`, `promotionctl fps [on|off]`, `fbfps [seconds]`, `linkhz [seconds]` (in `/var/jb/usr/bin`).
 

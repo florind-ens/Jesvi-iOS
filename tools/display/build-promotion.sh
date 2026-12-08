@@ -2,8 +2,8 @@
 # Build only the display switches, no system image:
 #   RedwoodProMotion.dylib (+ filter)   Settings: Display & Brightness > ProMotion, Developer > Show FPS
 #   RedwoodFPS.dylib (+ filter)         SpringBoard: the FPS counter
-#   RedwoodProMotionServer.dylib        backboardd: the 60/120 frame clock, for a phone whose image's libredwood
-#                                       does not call promotion_start() yet
+#   RedwoodProMotionServer.dylib        backboardd, SpringBoard, apps: the frame clock and QuartzCore's ProMotion
+#                                       gate, for a phone whose image's libredwood does not have them yet
 #   promotionctl, fbfps, linkhz         shell tools: the switch, frames shown per second, the display link rate
 # Install: tools/display/install-promotion.sh
 set -euo pipefail
@@ -19,7 +19,7 @@ CC=("${CC:-clang}" -target arm64-apple-ios16.5 -isysroot "$PROMOTION_SDK" -O2 -W
 "${CC[@]}" -fobjc-arc -dynamiclib -framework Foundation -framework UIKit -framework QuartzCore \
     -install_name /var/jb/usr/lib/TweakInject/RedwoodFPS.dylib \
     userland/src/fps_overlay.m -o "$PROMOTION_OUT/RedwoodFPS.dylib"
-"${CC[@]}" -dynamiclib -framework CoreFoundation \
+"${CC[@]}" -dynamiclib -framework CoreFoundation -lobjc \
     -install_name /var/jb/usr/lib/RedwoodProMotionServer.dylib \
     tools/display/promotion_server.c -o "$PROMOTION_OUT/RedwoodProMotionServer.dylib"
 "${CC[@]}" -framework CoreFoundation tools/display/promotionctl.c -o "$PROMOTION_OUT/promotionctl"

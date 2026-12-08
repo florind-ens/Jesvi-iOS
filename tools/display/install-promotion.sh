@@ -3,9 +3,10 @@
 # Puts what tools/display/build-promotion.sh built on the phone over SSH, nothing flashed:
 #   the two tweaks into /var/jb/usr/lib/TweakInject (they stay across reboots),
 #   the tools into /var/jb/usr/bin,
-#   the window server's library into /var/jb/usr/lib and onto kern.exec_inject for backboardd. That sysctl entry
-#   is gone after a reboot: until the image's libredwood has promotion_start() (userland/src/inject.c), run this
-#   again after a reboot for the ProMotion switch to act.
+#   RedwoodProMotionServer.dylib into /var/jb/usr/lib and onto kern.exec_inject for backboardd, SpringBoard and
+#   the apps' folders (an entry of it already there is replaced). That sysctl entry is gone after a reboot: until
+#   the image's libredwood has the gate (userland/src/promotion.h), run this again after a reboot for the ProMotion
+#   switch to act.
 # Old files are removed before the new ones are copied: this kernel keeps the signature of a file overwritten in
 # place. Nothing is restarted here: Settings shows the switches from its next start, the counter and the frame
 # clock come with the next SpringBoard / backboardd start (`killall backboardd` on the phone does both).
@@ -30,11 +31,10 @@ for t in RedwoodProMotion RedwoodFPS; do
 done
 rm -f $lib; cp RedwoodProMotionServer.dylib $lib; chown root:wheel $lib; chmod 755 $lib
 for t in promotionctl fbfps linkhz; do rm -f /var/jb/usr/bin/$t; cp $t /var/jb/usr/bin/; chmod 755 /var/jb/usr/bin/$t; done
-current=$(sysctl -n kern.exec_inject)
-case ";$current;" in
-*";$lib "*) echo "kern.exec_inject: $lib is there already" ;;
-*) sysctl -w kern.exec_inject="$current;$lib backboardd" >/dev/null; echo "kern.exec_inject: $lib added for backboardd" ;;
-esac
+entry="$lib backboardd SpringBoard /Applications/ /private/var/containers/Bundle/Application/ /var/containers/Bundle/Application/"
+others=$(sysctl -n kern.exec_inject | tr ";" "\n" | grep -v "^$lib " | paste -sd ";" -)
+sysctl -w kern.exec_inject="${others:+$others;}$entry" >/dev/null
+echo "kern.exec_inject: $lib for backboardd, SpringBoard and the apps"
 cd /; rm -rf $stage
 echo "installed; restart backboardd (killall backboardd) for the counter and the frame clock"
 '
