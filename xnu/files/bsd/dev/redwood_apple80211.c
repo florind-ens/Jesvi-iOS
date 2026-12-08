@@ -416,6 +416,22 @@ get(struct apple80211req *request)
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
+	case 106: {
+		/*
+		 * The signal bounds, dBm: IO80211's Apple80211CopyValue hands in 16 bytes (version 1) and turns
+		 * the three after the version into RSSI_MIN, RSSI_MAX and RSSI_THRESHOLD. wifid makes the
+		 * threshold its auto-join minimum (WiFiDeviceCreate's "SignalStrengthThreshold", copied into the
+		 * device manager's default once the radio is up). Unanswered, it keeps its placeholder 7 and
+		 * auto-join turns every network down: "Below minimum RSSI threshold". -80 lets in what a
+		 * phone joins by hand; wifid's own tighter ones (-70 unreliable, -65 driving) still apply.
+		 */
+		struct {
+			uint32_t version;
+			int32_t min, max, threshold;
+		} answer = { .version = 1, .min = -90, .max = -40, .threshold = -80 };
+
+		return give(request, &answer, sizeof(answer));
+	}
 	case 21:                                /* how the last join went (0: not over yet) */
 		lck_mtx_lock(&apple80211_lock);
 		request->req_val = (int32_t)join_result;
