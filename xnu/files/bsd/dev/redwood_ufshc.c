@@ -1682,6 +1682,33 @@ ufshc_security(bool out, uint8_t *buf, uint32_t len)
 	return error;
 }
 
+/*
+ * (2026-12-08) The Exynos controller completes a request only as what the slot's bit in UTRL_NEXUS_TYPE says it
+ * is: set, a SCSI command (UEFI leaves all 32 set); clear, anything else. A query sent in a slot marked as a
+ * SCSI command reached the device but was never marked complete (2026-11-06: doorbell bit kept, OCS invalid,
+ * the slot lost for the run). Samsung's driver clears the bit for every request that is not a SCSI command
+ * (ufs-exynos.c exynos_ufs_specify_nexus_t_xfer_req), and so does UEFI for its NOP and queries. The same here
+ * for the time of the query; the bit is set again after it, completed or not, so the register reads all ones
+ * whenever a SCSI command is placed. Only this slot's bit changes: the others are never written as anything
+ * but one.
+ */
+static void
+hc_nexus_scsi(const struct hc_slot *s, bool scsi)
+{
+	uint32_t bit = 1u << s->number, type;
+	boolean_t istate;
+
+	if (!hc_exynos) {
+		return;
+	}
+	lck_mtx_lock(&hc_lock);
+	istate = ml_set_interrupts_enabled(FALSE);
+	type = hc_read(EXYNOS_UTRL_NEXUS);
+	hc_write(EXYNOS_UTRL_NEXUS, scsi ? type | bit : type & ~bit);
+	ml_set_interrupts_enabled(istate);
+	lck_mtx_unlock(&hc_lock);
+}
+
 /* One flag query (SET or READ), waited for by spinning (a few at boot only); *value: the flag after it */
 static int
 hc_query_flag(uint8_t opcode, uint8_t idn, uint8_t *value)
@@ -1707,12 +1734,17 @@ hc_query_flag(uint8_t opcode, uint8_t idn, uint8_t *value)
 	c.dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
 	e = hc_place(s, &c, 0);
 	if (e == 0) {
+		hc_nexus_scsi(s, false);
 		e = hc_ring(s);
+		if (e != 0) {
+			hc_nexus_scsi(s, true);
+		}
 	}
 	if (e == 0) {
 		for (t = mach_absolute_time(); hc_finished(bit) == 0 && hc_us_since(t) < 1000000;) {
 			__builtin_arm_yield();
 		}
+		hc_nexus_scsi(s, true);
 		if (hc_finished(bit) == 0) {
 			/*
 			 * Measured (11:35): the device did take SET FLAG TW_EN -- writes went 215 -> 650 MB/s at once -- but this
