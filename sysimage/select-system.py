@@ -185,6 +185,12 @@ def wanted_file(path, size):
         # AppleCVA (mediaserverd), CoreUI, MediaCoreUI ... (about 64 MB more than the public ones)
         if path.endswith('.metallib'):
             return True
+        # Spotlight's ranking models (spotlight_l2*.mlmodelc, 28 MB): when a search activates
+        # searchd's ranking (PRSModelManager), it finds them with [NSBundle pathForResource:ofType:@"mlmodelc"]
+        # and aborts on the nil path without them, which leaves Spotlight and Settings search with no
+        # search daemon (2026-12-08).
+        if path.startswith('System/Library/PrivateFrameworks/SpotlightServices.framework/') and '.mlmodelc/' in path:
+            return True
         # Files' local provider is a 9 MB executable under PlugIns, outside
         # the helper directories below. The generic 4 MB resource limit drops
         # it while retaining Info.plist, leaving no On My iPhone provider.
