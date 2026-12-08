@@ -928,15 +928,16 @@ static uint32_t perf_profile = 1;
 static uint32_t gpu_max_khz = 572000; /* user: lower GPU bursts by default */
 static uint32_t m5_max_khz = 1586000; /* user: prioritize lower heat over M5 bursts */
 /*
- * Sliding ceilings (A, 2026-11-20): instead of a fixed M5 / GPU cap, a ceiling that follows the zone's temperature,
- * as Samsung's power allocator converges on its control temperature: the full burst while the zone is cool, sliding
- * down one of Samsung's clock steps at a time to the profile's floor at the hot mark. It reuses the thermal step's
- * readings (no extra work), moves up again only 2 C below where it moved down, and writes m5_max / gpu_max, so the
- * caps in profile_cap() stay the one place that limits. kern.redwood.dyncap=0: the fixed caps of before.
+ * Sliding ceilings (A, 2026-11-20) follow the M5 and GPU zone temperatures. They allow the profile's configured
+ * burst while the zone is cool, then lower the ceiling by Samsung clock steps down to the floor at the hot mark.
+ * The policy reuses the thermal step's readings and raises a ceiling after cooling 2 C below the threshold that
+ * lowered it. These ceilings can tighten the fixed profile caps.
+ * kern.redwood.dyncap=0 leaves the fixed caps in effect.
  */
 static uint32_t dyncap = 1;
 static struct dyn { uint32_t hi, lo; int t_lo, t_hi; } dyn_m5 = { 2208000, 1274000, 70, 86 },
     dyn_gpu = { 702000, 455000, 72, 88 };
+static uint32_t m5_thermal_cap, gpu_thermal_cap;
 /* the ceiling for zone temperature t, on one of gov[g]'s rungs (Samsung's steps), never under the range's floor */
 static uint32_t
 dyn_curve(const struct dyn *r, int t, unsigned g)
@@ -978,7 +979,7 @@ dyn_apply(const struct dyn *r, int t, unsigned g, uint32_t *cap)
 	}
 }
 SYSCTL_UINT(_kern_redwood, OID_AUTO, dyncap, CTLFLAG_RW | CTLFLAG_LOCKED, &dyncap, 0,
-    "1: M5/GPU ceilings slide with temperature (profile ranges); 0: fixed m5_max/gpu_max");
+    "1: temperature can further lower M5/GPU ceilings; 0: fixed m5_max/gpu_max");
 SYSCTL_UINT(_kern_redwood, OID_AUTO, dyn_m5_hi, CTLFLAG_RW | CTLFLAG_LOCKED, &dyn_m5.hi, 0, "M5 ceiling when cool, kHz");
 SYSCTL_UINT(_kern_redwood, OID_AUTO, dyn_m5_lo, CTLFLAG_RW | CTLFLAG_LOCKED, &dyn_m5.lo, 0, "M5 ceiling when hot, kHz");
 SYSCTL_INT(_kern_redwood, OID_AUTO, dyn_m5_tlo, CTLFLAG_RW | CTLFLAG_LOCKED, &dyn_m5.t_lo, 0, "BIG zone C up to which the M5 may burst");
@@ -1092,33 +1093,37 @@ SYSCTL_INT(_kern_redwood, OID_AUTO, gpu_sustain, CTLFLAG_RW | CTLFLAG_LOCKED,
 SYSCTL_UINT(_kern_redwood, OID_AUTO, gpu_policy_cap, CTLFLAG_RD | CTLFLAG_LOCKED,
     &gpu_policy_cap, 0, "GPU policy ceiling in kHz; 0 means no additional cap");
 
+/* A zero ceiling means this policy has no limit. */
+static uint32_t
+lower_cap(uint32_t a, uint32_t b)
+{
+	return b != 0 && (a == 0 || b < a) ? b : a;
+}
+
 /* the profile's cap for domain index d on top of `cap' (0: none) */
 static uint32_t
 profile_cap(unsigned d, uint32_t cap, int prof)
 {
 	uint32_t p = prof == PROF_OFF ? domains[d].safe : prof == PROF_LPM ? domains[d].mid : 0;
 
-    if (domains[d].domain == D_CL2 && m5_max_khz && (!p || m5_max_khz < p)) {
-        p = m5_max_khz;
-    }
-    if (domains[d].domain == D_G3D && gpu_max_khz && (!p || gpu_max_khz < p)) {
-        p = gpu_max_khz;
-    }
-    if (domains[d].domain == D_G3D && gpu_policy_cap && (!p || gpu_policy_cap < p)) {
-        p = gpu_policy_cap;
-    }
-
-	if (domains[d].domain == D_MIF) {
+	switch (domains[d].domain) {
+	case D_CL2:
+		p = lower_cap(p, m5_max_khz);
+		p = lower_cap(p, dyncap ? m5_thermal_cap : 0);
+		break;
+	case D_G3D:
+		p = lower_cap(p, gpu_max_khz);
+		p = lower_cap(p, dyncap ? gpu_thermal_cap : 0);
+		p = lower_cap(p, gpu_policy_cap);
+		break;
+	case D_MIF:
 		p = prof == PROF_OFF ? 421000 : prof == PROF_LPM ? 1352000 : 0;
+		break;
 	}
 	if (efficiency_active(domains[d].domain)) {
-		uint32_t e = efficiency_cap(domains[d].domain);
-
-		if (e && (!p || e < p)) {
-			p = e;
-		}
+		p = lower_cap(p, efficiency_cap(domains[d].domain));
 	}
-	return p && (!cap || p < cap) ? p : cap;
+	return lower_cap(p, cap);
 }
 
 static void
@@ -1423,8 +1428,7 @@ acpm_thread(void *arg, wait_result_t wr_unused)
 				gov_low[g] = 0;
 			} else if (busy >= 0) {
 				/* the lowest rung that would leave it at most `aim` % busy */
-				uint32_t current = efficiency_active(domains[d].domain) && gov_sent[g] ?
-				    gov_sent[g] : gov[g].rung[gov_rung[g]];
+				uint32_t current = gov_sent[g] ? gov_sent[g] : gov[g].rung[gov_rung[g]];
 				uint64_t need = (uint64_t)current * (uint64_t)busy / gov[g].aim;
 				unsigned fit = 0;
 
@@ -1483,15 +1487,18 @@ acpm_thread(void *arg, wait_result_t wr_unused)
 		if (mode >= 2) {
 			bigoff_check(temp[0]);          /* zones[0] = "big" */
 			if (dyncap) {
-				uint32_t m5 = m5_max_khz, g3d = gpu_max_khz;
+				uint32_t m5 = lower_cap(m5_max_khz, m5_thermal_cap);
+				uint32_t g3d = lower_cap(gpu_max_khz, gpu_thermal_cap);
 
-				dyn_apply(&dyn_m5, temp[0], 2, &m5_max_khz);     /* gov[2] = M5, zone big */
-				dyn_apply(&dyn_gpu, temp[3], 3, &gpu_max_khz);   /* gov[3] = GPU, zone g3d */
-				if (m5 != m5_max_khz || g3d != gpu_max_khz) {
+				dyn_apply(&dyn_m5, temp[0], 2, &m5_thermal_cap);     /* gov[2] = M5, zone big */
+				dyn_apply(&dyn_gpu, temp[3], 3, &gpu_thermal_cap);   /* gov[3] = GPU, zone g3d */
+				uint32_t next_m5 = lower_cap(m5_max_khz, m5_thermal_cap);
+				uint32_t next_g3d = lower_cap(gpu_max_khz, gpu_thermal_cap);
+				if (m5 != next_m5 || g3d != next_g3d) {
 					static uint32_t told;
 					if (told++ < 200) {
 						dlog("dyncap: big %d C g3d %d C: M5 <= %u, GPU <= %u MHz", temp[0], temp[3],
-						    m5_max_khz / 1000, gpu_max_khz / 1000);
+						    next_m5 / 1000, next_g3d / 1000);
 					}
 				}
 			}

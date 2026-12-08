@@ -273,6 +273,7 @@ iokit/Kernel/MiniDrivers.h
 iokit/Kernel/MiniIOMobileFramebuffer.cpp
 iokit/Kernel/MiniIOMobileFramebufferCalibration.h
 iokit/Kernel/MiniIOMobileFramebufferMode.h
+iokit/Kernel/MiniIOMobileFramebufferTiming.h
 iokit/Kernel/MiniIONetworkStack.cpp
 iokit/Kernel/MiniIOSurface.cpp
 iokit/Kernel/MiniIOSurface.h

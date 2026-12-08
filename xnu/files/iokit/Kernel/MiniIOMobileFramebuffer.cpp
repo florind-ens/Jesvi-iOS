@@ -21,6 +21,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSerialize.h>
+#include "MiniIOMobileFramebufferTiming.h"
 #include "redwood_graphics_policy.h"
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
@@ -631,7 +632,7 @@ public:
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
 	unsigned        fSwapFirst, fSwapsWaiting;
 	uint32_t        fSwapsQueued, fSwapsDone;       /* tickets: present() hands them out, the presenter retires them */
-	uint64_t        fLatchTime;                     /* when the scaler's last frame was seen taken: the panel's phase */
+	uint64_t        fFrameStartTime;                /* latest DECON frame-start interrupt timestamp */
 	bool            fSwapQueuedUse[SWAP_QUEUE];     /* the slot's surface was counted in use when queued */
 	uint32_t        fStatSwapWaitTimeouts;
 	uint32_t        fShownSwapID, fQueuedSwapID;    /* the last swap on the panel, and the last queued (SwapWait) */
@@ -1707,9 +1708,6 @@ IOMobileFramebuffer::scalerWait(void)
 	fStatScanWait += mach_absolute_time() - began;
 	fScanPending = false;
 	taken = (dpuRead(fDecon, DECON_SHADOW_UPDATE) & mask) == 0;
-	if (taken) {
-		fLatchTime = mach_absolute_time();
-	}
 	irq = dpuRead(fDma5, IDMA_IRQ_REG);
 	dppIrq = dpuRead(fDpp5, DPP_IRQ_REG);
 	cfg = dpuRead(fDpp5, DPP_CFG_ERR_STATE_REG);
@@ -1957,6 +1955,7 @@ IOMobileFramebuffer::frameIrq(void * context, uint32_t intid)
 	dpuWrite(fb->fDecon, DECON_INT_PENDING, pending & (DECON_INT_FRAME_START | DECON_INT_FRAME_DONE | DECON_INT_EXTRA));
 	gic_v3_spi_mask(intid);
 	if (pending & DECON_INT_FRAME_START) {
+		__atomic_store_n(&fb->fFrameStartTime, mach_absolute_time(), __ATOMIC_RELAXED);
 		OSIncrementAtomic((volatile SInt32 *) &fb->fFrameStarts);
 	}
 	thread_wakeup((event_t) (uintptr_t) &fb->fFrameStarts);
@@ -3692,29 +3691,13 @@ IOMobileFramebufferUserClient::vsyncFired(thread_call_param_t self, thread_call_
 void
 IOMobileFramebufferUserClient::armVSync(void)
 {
-	uint64_t period, now = mach_absolute_time();
+	uint64_t period, offset;
+	uint64_t frameStart = fOwner != NULL ? __atomic_load_n(&fOwner->fFrameStartTime, __ATOMIC_RELAXED) : 0;
+	uint64_t now = mach_absolute_time();
 
-	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
-	fVSyncTime += period;
-	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
-		fVSyncTime = now + period;
-	}
-	/*
-	 * In step with the panel when the controller reads the frames itself: a vsync just after a frame was
-	 * taken. A swap waits for its frame to be taken (fb_swapwait); a vsync out of phase with that makes
-	 * the window server miss every other one (run 18: 33-35 frames a second, 6-7.5 ms waited a frame).
-	 */
-	uint64_t latch = fOwner != NULL ? fOwner->fLatchTime : 0, slack;
-
-	nanoseconds_to_absolutetime(300 * NSEC_PER_USEC, &slack);
-	if (latch != 0 && now > latch && now - latch < 120 * period) {
-		uint64_t next = latch + slack + ((now - latch) / period + 1) * period;
-
-		if (next > now && next <= now + period + slack) {
-			fVSyncTime = next;
-		}
-	}
+	nanoseconds_to_absolutetime(300 * NSEC_PER_USEC, &offset);
+	fVSyncTime = rw_next_vsync(now, fVSyncTime, period, frameStart, offset);
 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 }
 
