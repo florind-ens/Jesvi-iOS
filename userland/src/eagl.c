@@ -1884,6 +1884,19 @@ static void *ca_context;                /* CoreAnimation's GLContext */
 static GLfloat function_values[90][20];
 static uint8_t function_given[90];
 
+/*
+ * CoreAnimation's function in use (the byte at +0x10 of the object at +0x10 of its GLContext), or 90 (not known)
+ * when there is no context yet or the context has no such object: the context that draws AirPlay's wireless
+ * display had none in a draw while mirroring, and reading through it took backboardd down (SIGSEGV at 0x10).
+ */
+static unsigned
+ca_function(void)
+{
+	const uint8_t *object = ca_context != NULL ? *(const uint8_t **)((char *)ca_context + 0x10) : NULL;
+
+	return object != NULL ? object[0x10] : 90;
+}
+
 /* From inject.c, at every GLContext::function_uniform(): the numbers a function is given, which no shader of CoreAnimation's takes. */
 void
 redwood_gl_function_values(void *context, unsigned function, unsigned index, size_t components, size_t count, const float *values)
@@ -2215,8 +2228,7 @@ vblur_level(struct eagl *e, int from)
 static bool
 reads_what_it_writes(struct eagl *e)
 {
-	return e->program == 0 && e->colour != 0 && e->colour == e->bound[0] && ca_context != NULL &&
-	       *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) == FUNCTION_VARIABLE_DOWNSAMPLE;
+	return e->program == 0 && e->colour != 0 && e->colour == e->bound[0] && ca_function() == FUNCTION_VARIABLE_DOWNSAMPLE;
 }
 
 static void
@@ -2776,7 +2788,7 @@ group_draw_begin(struct eagl *e, GLint enabled[4])
 {
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	static uint8_t said[90];
-	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
+	unsigned function = ca_function();
 	struct group_texture *into = group_of(e, e->colour), *from = NULL;
 	const GLfloat *colours = NULL;
 	GLfloat matrix[16], texmat[4] = { 1, 1, 0, 0 };
@@ -2900,7 +2912,7 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 {
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	static uint8_t said[90];
-	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;      /* (90: not known yet) */
+	unsigned function = ca_function();      /* (90: not known yet) */
 	GLint rows = 0;
 	GLuint program;
 

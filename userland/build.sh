@@ -146,7 +146,9 @@ INJECT=${INJECT-"/redwood/lib/libredwood.dylib backboardd containermanagerd cont
 /var/jb/usr/lib/libredwood-metalon.dylib PhotosPosterProvider GradientPosterExtension EmojiPosterExtension
 /var/jb/usr/lib/libredwood-duet.dylib duetexpertd
 /redwood/lib/libredwood-mis.dylib misd sharingd
-/redwood/lib/libredwood-mgcell.dylib Preferences"}
+/redwood/lib/libredwood-mgcell.dylib Preferences
+/redwood/lib/libredwood-airplay.dylib mediaserverd
+/redwood/lib/libredwood-mirror.dylib backboardd"}
 # (libredwood-metaloff is NOT in the boot list (B, 2026-11-14): it only matters while metal_props is on, and its
 #  IORegistry hooks were the common factor of two stack overflows -- mediaserverd SIGBUS at its guard page, and
 #  CollectionsPoster with metalon. Add it live to kern.exec_inject when metal_props is switched on.)
@@ -376,6 +378,13 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-o obj/libredwood-mis.dylib src/mis_ct.m
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood-mgcell.dylib -framework CoreFoundation -lobjc \
 			-o obj/libredwood-mgcell.dylib src/mg_cellular.c
+		# AirPlay: the endpoint manager in mediaserverd, with en0 standing in for the missing AWDL interface
+		# (src/airplay_endpoint.c), and screen mirroring in backboardd: the wireless display's frame is copied on
+		# the CPU where QuartzCore wants a hardware scaler this phone lacks (src/airplay_mirror.c)
+		$DYN -dynamiclib -install_name /redwood/lib/libredwood-airplay.dylib -framework CoreFoundation -lobjc \
+			-o obj/libredwood-airplay.dylib src/airplay_endpoint.c
+		$DYN -dynamiclib -install_name /redwood/lib/libredwood-mirror.dylib -framework CoreFoundation -framework IOSurface -lobjc \
+			-o obj/libredwood-mirror.dylib src/airplay_mirror.c
 		# ... and the network behind the access point (tools/hotspot: addresses, NAT, CLAT46; misctl for tests)
 		mkdir -p obj/hotspot-inc/net obj/hotspot-inc/libkern
 		# XNU's headers: the developer tree, or (a release checkout has none) the release kernel's prepared tree
@@ -623,6 +632,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libredwood-finder.dylib ] && cp obj/libredwood-finder.dylib root/lib/
 	[ -f obj/libredwood-mis.dylib ] && cp obj/libredwood-mis.dylib root/lib/
 	[ -f obj/libredwood-mgcell.dylib ] && cp obj/libredwood-mgcell.dylib root/lib/
+	[ -f obj/libredwood-airplay.dylib ] && cp obj/libredwood-airplay.dylib root/lib/
+	[ -f obj/libredwood-mirror.dylib ] && cp obj/libredwood-mirror.dylib root/lib/
 	for p in rwdhcpd rwpf clat-test misctl; do [ ! -f obj/$p ] || cp obj/$p root/bin/; done
 	cp ../tools/hotspot/hotspot-up.sh root/bin/ && chmod 755 root/bin/hotspot-up.sh
 	[ -f obj/register_finder_host ] && cp obj/register_finder_host root/bin/

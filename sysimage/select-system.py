@@ -110,7 +110,11 @@ AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/D22/', 'Library/Audio
          'System/Library/Audio/UISounds/',
          # Bluetooth headphones: bluetoothd's audio devices reach mediaserverd through this HAL plug-in (B, 2026-11-07:
          # the Buds paired but the sound stayed on the speaker)
-         'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/')
+         'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/',
+         # AirPlay: AirPlaySender creates its audio device through this HAL plug-in (FigHALAudioDeviceBroker);
+         # without it APEndpointTriggerAudioHALDeviceCreation fails and MediaExperience ends a Screen Mirroring
+         # session 5 s after it starts (2026-12-07: with it, mirroring stays up and the sound goes to the TV)
+         'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
 
