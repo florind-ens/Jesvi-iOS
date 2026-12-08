@@ -1046,6 +1046,19 @@ index 3ff76469965d..f829dcbf9830 100644
  	mbp->msg_bufc[mbp->msg_bufx++] = c;
  	if (mbp->msg_bufx >= mbp->msg_size) {
  		mbp->msg_bufx = 0;
+diff --git a/bsd/kern/subr_log_stream.c b/bsd/kern/subr_log_stream.c
+index e994afaf0d8a..c5a40090d08c 100644
+--- a/bsd/kern/subr_log_stream.c
++++ b/bsd/kern/subr_log_stream.c
+@@ -653,7 +653,7 @@ log_stream_teardown(log_stream_t *ls)
+ 		kfree_data(ls->ls_buf, buf_size);
+ 	}
+ 	if (ls->ls_blk) {
+-		kfree_type(uint8_t, ls->ls_blk_count, ls->ls_blk);
++		kfree_data(ls->ls_blk, ls->ls_blk_count);
+ 	}
+ 	bzero(ls, sizeof(*ls));
+ }
 diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
 index 4ca22ee4371a..e95e618b4cb6 100644
 --- a/bsd/kern/sys_generic.c
