@@ -996,7 +996,9 @@ fi
 if [ "${DEVICE:-x1slte}" = x1slte ] && [ -d "$IOS/rootfs/usr/lib" ]; then
     python3 ../tools/camera/prepare-root.py root --binaries obj
 fi
-python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
+# (free blocks in this read-only RAM disk only take room: x1slte has 14.4 MB for it, recovery+52 MiB to the end, and
+#  the sensor hub firmware put the default 256 over that limit on 2026-12-09)
+python3 ../tools/apfs/mkapfs.py -z --plain fw --slack "${ROOT_SLACK:-128}" -o root.apfs redwood=root | tail -1
 [ -z "$CHECK" ] || ../tools/apfs/check-image.sh root.apfs redwood=root
 
 # --- the RAM part of a boot off the flash: FLASHBOOT=1 -> flashboot.apfs --------------------------------
