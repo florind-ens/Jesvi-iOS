@@ -792,6 +792,162 @@ attention_fixes(const char *arguments)
 	method_setImplementation(method, (IMP)my_value_for_entitlement);
 }
 
+/*
+ * Apps that keep the screen awake (UIApplication idleTimerDisabled: a video, a game, navigation). The idle timer
+ * further down stands in for SpringBoard's, which never fires here (it is reset about once a second, source not
+ * found), so it must also know when SpringBoard wants no timeout at all. SpringBoard says so here: its idle timer
+ * is the AttentionAwareness client "com.apple.springboard.GlobalBacklightIdleTimer", and when its idle policy comes
+ * out Disabled (the scene in front set idleTimerDisabled, or the lock screen's own reasons) it SUSPENDs that client
+ * and the server here drops it ("AW SHARED MEM: closing index 2 for client with pid 10"); when the policy comes
+ * back the client is added again and reconfigured. (Seen 2026-12-10 with YouTube: "Scene ... is setting
+ * idleTimerDisabled to: YES" -> "_setIdleTimerWithDescriptor: mode: Disabled" -> "attention client SUSPEND".)
+ * So: that client present and valid = a timeout is wanted. Boot-arg idle_aw=0 leaves this out (always wanted).
+ */
+#define SB_IDLE_CLIENT CFSTR("com.apple.springboard.GlobalBacklightIdleTimer")
+extern void objc_release(id object);
+static pthread_mutex_t sb_idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static id sb_idle_client;               /* retained; NULL while SpringBoard has none */
+static bool sb_idle_seen;               /* one was seen since backboardd started (before that: no opinion) */
+static void (*orig_aw_add_client)(id scheduler, SEL selector, id client);
+static void (*orig_aw_set_config)(id client, SEL selector, id config, BOOL reset, id reply);
+static void (*orig_aw_invalidate)(id client, SEL selector);
+static void (*orig_aw_invalidate_with)(id client, SEL selector, id handler);
+
+static bool
+is_sb_idle_client(id client)
+{
+	CFStringRef identifier = client != NULL ?
+	    ((CFStringRef (*)(id, SEL))objc_msgSend)(client, sel_registerName("identifier")) : NULL;
+
+	return identifier != NULL && CFGetTypeID(identifier) == CFStringGetTypeID() && CFEqual(identifier, SB_IDLE_CLIENT);
+}
+
+static void
+sb_idle_client_is(id client, const char *why)
+{
+	id old;
+	bool changed;
+
+	pthread_mutex_lock(&sb_idle_lock);
+	old = sb_idle_client;
+	changed = (old == NULL) != (client == NULL);
+	if (old != client) {
+		sb_idle_client = client != NULL ? objc_retain(client) : NULL;
+	} else {
+		old = NULL;
+	}
+	sb_idle_seen = true;
+	pthread_mutex_unlock(&sb_idle_lock);
+	if (old != NULL) {
+		objc_release(old);
+	}
+	if (changed) {
+		say("redwood: idle timer: SpringBoard's idle timer %s (%s)\n", client != NULL ? "back: timeouts apply" :
+		    "suspended: no timeout (something keeps the screen awake)", why);
+	}
+}
+
+static void
+my_aw_add_client(id scheduler, SEL selector, id client)
+{
+	orig_aw_add_client(scheduler, selector, client);
+	if (is_sb_idle_client(client)) {
+		sb_idle_client_is(client, "added");
+	}
+}
+
+static void
+my_aw_set_config(id client, SEL selector, id config, BOOL reset, id reply)
+{
+	orig_aw_set_config(client, selector, config, reset, reply);
+	if (is_sb_idle_client(client)) {
+		sb_idle_client_is(client, "configured");
+	}
+}
+
+static void
+sb_idle_client_gone(id client)
+{
+	bool ours;
+
+	pthread_mutex_lock(&sb_idle_lock);
+	ours = client != NULL && client == sb_idle_client;
+	pthread_mutex_unlock(&sb_idle_lock);
+	if (ours) {
+		sb_idle_client_is(NULL, "invalidated");
+	}
+}
+
+static void
+my_aw_invalidate(id client, SEL selector)
+{
+	orig_aw_invalidate(client, selector);
+	sb_idle_client_gone(client);
+}
+
+static void
+my_aw_invalidate_with(id client, SEL selector, id handler)
+{
+	orig_aw_invalidate_with(client, selector, handler);
+	sb_idle_client_gone(client);
+}
+
+/* 1: SpringBoard wants an idle timeout (or has not said); 0: it wants none right now */
+static int
+springboard_wants_timeout(void)
+{
+	int wants = 1;
+
+	pthread_mutex_lock(&sb_idle_lock);
+	if (sb_idle_seen) {
+		wants = sb_idle_client != NULL &&
+		    !((BOOL (*)(id, SEL))objc_msgSend)(sb_idle_client, sel_registerName("invalid"));
+	}
+	pthread_mutex_unlock(&sb_idle_lock);
+	return wants;
+}
+
+/* the original is stored in *original BEFORE the method is replaced (the server's queue may call it at once) */
+static bool
+hook_instance(const char *class_name, const char *selector, IMP replacement, const char *types, void *original)
+{
+	Class cls = objc_getClass(class_name);
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+	const char *have = method ? method_getTypeEncoding(method) : NULL;
+
+	if (method == NULL || have == NULL || strcmp(have, types) != 0) {
+		say("redwood: idle timer: -[%s %s] %s%s; not followed\n", class_name, selector,
+		    method ? "has types " : "not found", have ? have : "");
+		return false;
+	}
+	*(IMP *)original = method_getImplementation(method);
+	method_setImplementation(method, replacement);
+	return true;
+}
+
+/* (from the idle thread until it works: AttentionAwareness's classes may not be there at start-up) */
+static bool
+follow_springboard_idle_timer(void)
+{
+	static bool installed;
+	bool add, config, invalidate, invalidate_with;
+
+	if (installed || objc_getClass("AWRemoteClient") == NULL || objc_getClass("AWScheduler") == NULL) {
+		return installed;
+	}
+	installed = true;
+	/* the types as in 20F66 (v void, @ id, B BOOL, @? block); a different shape is left alone */
+	add = hook_instance("AWScheduler", "addClient:", (IMP)my_aw_add_client, "v24@0:8@16", &orig_aw_add_client);
+	config = hook_instance("AWRemoteClient", "setClientConfig:shouldReset:reply:", (IMP)my_aw_set_config,
+	    "v36@0:8@16B24@?28", &orig_aw_set_config);
+	invalidate = hook_instance("AWRemoteClient", "invalidate", (IMP)my_aw_invalidate, "v16@0:8", &orig_aw_invalidate);
+	invalidate_with = hook_instance("AWRemoteClient", "invalidateWithHandler:", (IMP)my_aw_invalidate_with,
+	    "v24@0:8@?16", &orig_aw_invalidate_with);
+	say("redwood: idle timer: following SpringBoard's idle timer client (add %d, config %d, invalidate %d/%d)\n",
+	    add, config, invalidate, invalidate_with);
+	return true;
+}
+
 static void
 window_server_fixes(void)
 {
@@ -1567,6 +1723,7 @@ static void *
 idle_thread(__unused void *argument)
 {
 	int lock_s = 10, auto_s = 60, mode = 2;     /* user 2026-11-20: sleep on lock screen and unlocked */
+	bool follow_sb = true;                      /* idle_aw=0: an app keeping the screen awake is not asked */
 	uint64_t woke_at = 0;
 	int aod_token = NOTIFY_TOKEN_INVALID;
 	bool was_on = false, booted = false;
@@ -1583,6 +1740,9 @@ idle_thread(__unused void *argument)
 		if (at != NULL && atoi(at + 12) >= 3) {
 			lock_s = atoi(at + 12);
 		}
+		if ((at = strstr(arguments, "idle_aw=0")) != NULL && (at == arguments || at[-1] == ' ')) {
+			follow_sb = false;
+		}
 	}
 	if (mode == 0) {
 		return NULL;                    /* idle_lock=0: iOS's own, broken, idle timer */
@@ -1597,6 +1757,9 @@ idle_thread(__unused void *argument)
 		size_t len = sizeof(quiet);
 
 		sleep(1);
+		if (follow_sb) {
+			(void)follow_springboard_idle_timer();
+		}
 		/* (the clock read AFTER the sleep: read before it, a touch during the sleep was "newer than now" and the
 		 * unsigned difference wrapped to a huge idle time -- touching locked the phone) */
 		now = mach_absolute_time();
@@ -1649,6 +1812,12 @@ idle_thread(__unused void *argument)
 		if (!locked && sysctlbyname("kern.redwood.snd_quiet_ms", &quiet, &len, NULL, 0) == 0 && quiet >= 0 &&
 		    quiet < 5000) {
 			last_input_at = now;            /* sound playing: as if touched */
+			continue;
+		}
+		if (!locked && follow_sb && !springboard_wants_timeout()) {
+			/* an app keeps the screen awake (SpringBoard suspended its own idle timer): as iOS, no Auto-Lock.
+			 * (Not for a wake nobody touched: a wake in the pocket still goes dark after lock_s.) */
+			last_input_at = now;
 			continue;
 		}
 		input_at = last_input_at;

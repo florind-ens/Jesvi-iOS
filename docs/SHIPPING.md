@@ -778,7 +778,7 @@ this file is the changelog; "Open" lists what a release must mention as known is
 - Proximity is registered/enabled but near/far operation is not verified; raw diagnostics are available through `shub.prox`.
 - No True Tone: there is no usable front colour sensor, so Settings does not offer it (the fixed-warmth stand-in was removed 2026-12-08).
 - CoreMotion raw gyro samples work; the combined device-motion/attitude stream still returns no samples.
-- The screen timeout is our stand-in (backboardd), not iOS's own idle timer: native fix is TASKS R1b.
+- The screen timeout is our stand-in (backboardd), not iOS's own idle timer: SpringBoard resets its own idle timer about once a second (`updateIdleTimerForReason:"IdleTimerReset"`, source not found), so it never fires and there is no dim before the lock. Apps keeping the screen awake are honoured (see Sleep).
 - Mic: the kernel's diagnostic peak counter reads full scale on every capture although recorded files do not clip (only
   with `snd_debug=1`).
 - The thermal fix below was confirmed on one cold start after the flash (peak 83 C, no restart); watch the
@@ -868,7 +868,7 @@ this file is the changelog; "Open" lists what a release must mention as known is
   untagged lost-attention event here ("attention client lost event tag is not a number") and it never dims. Our own
   idle timer in backboardd (`userland/src/inject.c`) presses the lock button after **10 s** when woken and not touched
   (`idle_lock_s=`), or the **Auto-Lock** time once touched (SpringBoard's lock state is unreliable here). **Off by default** (user, 18:55): `idle_lock=0` off, `1` only an untouched wake, `2` also Auto-Lock (Settings value; Never = off), not while sound played in the
-  last 5 s (`kern.redwood.snd_quiet_ms`). `idle_lock=0` turns it off. Tested by the user: lock screen 10 s, home screen 60 s. Known gap: a silent video unlocked still locks.
+  last 5 s (`kern.redwood.snd_quiet_ms`). `idle_lock=0` turns it off. Tested by the user: lock screen 10 s, home screen 60 s. Apps that keep the screen awake (`idleTimerDisabled`: video, games, navigation) are honoured since 2026-12-10: SpringBoard suspends its AttentionAwareness idle client (`com.apple.springboard.GlobalBacklightIdleTimer`) then, and the stand-in skips Auto-Lock while that client is gone (`idle_aw=0` turns this off). Tested: muted YouTube stayed on past Auto-Lock, locked Auto-Lock after the pause.
 - **Screen-off profile** (automatic, no switch): memory 421 MHz (was 2730 always; 2.7 vs 15.7 GB/s measured), every
   CPU cluster at its low step, GPU lowest (`bsd/dev/redwood_exynos_acpm.c`, `dvfs_sleep=0` off). Full clocks again
   the moment the display comes on (before the first frame).
