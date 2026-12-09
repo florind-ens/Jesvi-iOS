@@ -26,6 +26,14 @@
 /* Native HID active/monitoring demand, consumed by the hub's SPI owner. */
 #define REDWOOD_SENSORS_PROXIMITY _IOW('R', 1, uint32_t)
 
+/* the sample period a consumer asks for (backboardd, from CoreMotion's ReportInterval): type ACCEL, GYRO or MAG,
+ * us 0 for the default (boot-arg shub_ms) */
+struct redwood_sensors_period {
+	uint32_t type;
+	uint32_t us;
+};
+#define REDWOOD_SENSORS_PERIOD _IOW('R', 2, struct redwood_sensors_period)
+
 #define REDWOOD_SENSORS_NAME    "redwood-sensors"
 #define REDWOOD_SENSORS_DEVICE  "/dev/redwood-sensors"
 
@@ -53,6 +61,7 @@ void redwood_sensors_device(void);
 void redwood_sensors_post(const struct redwood_sensor_sample *s);
 int redwood_sensors_readers(void);
 uint32_t redwood_sensors_proximity_mode(void);
+uint32_t redwood_sensors_period_ms(uint32_t type);  /* 0: nothing asked */
 void redwood_als_publish(void);
 
 void redwood_ssp_init(void);            /* boot-arg shub=N: the S20's sensor hub (bsd/dev/redwood_ssp.c) */

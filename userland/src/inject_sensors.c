@@ -131,6 +131,7 @@ struct service {
 	volatile bool opened;
 	IOHIDEventRef last;             /* the last event, for copyEvent (CoreBrightness asks for the light's) */
 	uint32_t last_type;
+	uint32_t report_us;             /* the last ReportInterval asked for, us */
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -165,6 +166,28 @@ set_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef
 			return false;
 		}
 		say("redwood: sensors: native proximity mode %u, emitter requested %u\n", mode, required);
+	}
+
+	if (made->usage == HID_USAGE_ACCELEROMETER || made->usage == HID_USAGE_GYRO || made->usage == HID_USAGE_COMPASS) {
+		if (key && value && CFEqual(key, CFSTR("ReportInterval")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t asked = 0;
+			CFNumberGetValue(value, kCFNumberSInt64Type, &asked);
+			struct redwood_sensors_period p = {
+				.type = made->usage == HID_USAGE_ACCELEROMETER ? REDWOOD_SENSOR_ACCEL :
+				    made->usage == HID_USAGE_GYRO ? REDWOOD_SENSOR_GYRO : REDWOOD_SENSOR_MAG,
+				.us = asked < 0 ? 0 : asked > UINT32_MAX ? UINT32_MAX : (uint32_t)asked,
+			};
+			if (ioctl(device, REDWOOD_SENSORS_PERIOD, &p) != 0) {
+				say("redwood: sensors: period request failed: %s\n", strerror(errno));
+				return false;
+			}
+			if (p.us != made->report_us) {
+				made->report_us = p.us;
+				say("redwood: sensors: %s every %u us asked\n",
+				    made->usage == HID_USAGE_ACCELEROMETER ? "accelerometer" :
+				    made->usage == HID_USAGE_GYRO ? "gyroscope" : "magnetometer", p.us);
+			}
+		}
 	}
 
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&

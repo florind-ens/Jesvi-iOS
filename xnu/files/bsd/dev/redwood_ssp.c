@@ -173,6 +173,7 @@ static volatile uint8_t *gpp3, *gpp6, *gpb0, *gpm19, *gpa0, *gpa1, *gpa4;
 static uint32_t steps, keep = 1, log_frames, div_ratio = 15, ap_rev = 21;
 /* 2026-11-13 (user: the sensor by the camera flashes every second, the phone laggy): the motion sensors at 60 ms
  * (~16 Hz, plenty for rotation) instead of 20; shub_ms=20 gives that back. */
+static uint32_t shub_rate = 1, shub_min_ms = 5;  /* shub_rate=0: ignore the periods consumers ask for */
 static uint32_t want_sensors = 0x2b3, period_ms = 60, req_rpc = SHUB_RPC_SENSOR_REQ, req_len = 1;
 /* Light stays continuous while awake. The visible IR emitter needs explicit
  * native proximity demand; periodic unsolicited bursts are never necessary. */
@@ -1205,6 +1206,19 @@ sensor_on(uint8_t id, uint32_t ms)
 	return true;
 }
 
+/* a new period for a sensor already added (CHANGE_DELAY takes the payload of ADD) */
+static bool
+sensor_delay(uint8_t id, uint32_t ms)
+{
+	uint8_t b[10];
+
+	b[0] = id;
+	shub_put32(b + 1, ms);
+	shub_put32(b + 5, 0);
+	b[9] = 0;
+	return ssp_cmd(SSP_CHANGE_DELAY, SSP_AP2HUB_WRITE, 0, b, sizeof(b));
+}
+
 static uint32_t prox_init = 1;
 static void
 proximity_setup(void)
@@ -1612,6 +1626,7 @@ run(void)
 		                                                   { SSP_PRESSURE, 1000 } };
 	uint32_t frames_at_time = 0;
 	uint64_t report_at = now_ns();
+	static uint32_t motion_ms[SSP_SENSORS];  /* the period each motion sensor runs at; 0: not on */
 
 	proximity_setup();
 	if ((want_sensors & (1u << SSP_LIGHT)) && (ssp.found & (1ull << SSP_LIGHT))) redwood_als_publish();
@@ -1628,7 +1643,9 @@ run(void)
 				ms = slow[i].ms ? slow[i].ms : prox_ms;
 			}
 		}
-		say("shub: 6: sensor %u on, every %u ms: %s\n", id, ms, sensor_on(id, ms) ? "taken" : "NOT taken");
+		bool taken = sensor_on(id, ms);
+		say("shub: 6: sensor %u on, every %u ms: %s\n", id, ms, taken ? "taken" : "NOT taken");
+		if (taken && (id == SSP_ACCEL || id == SSP_GYRO || id == SSP_MAG)) motion_ms[id] = ms;
 	}
 	gnss_live = true;
 	state = "running";
@@ -1661,6 +1678,29 @@ run(void)
 				}
 			}
 			__atomic_store_n(&sensor_power_state, (uint32_t)ssp.enabled, __ATOMIC_RELAXED);
+		}
+		{       /* the period a consumer asked for (CoreMotion's ReportInterval), only while the display is on */
+			static const struct { uint8_t id; uint32_t type; } motion[] = {
+				{ SSP_ACCEL, REDWOOD_SENSOR_ACCEL }, { SSP_GYRO, REDWOOD_SENSOR_GYRO }, { SSP_MAG, REDWOOD_SENSOR_MAG } };
+			for (unsigned i = 0; i < sizeof(motion) / sizeof(motion[0]); i++) {
+				uint8_t id = motion[i].id;
+				if (!(ssp.enabled & (1ull << id)) || motion_ms[id] == 0) {
+					continue;
+				}
+				uint32_t asked = shub_rate ? redwood_sensors_period_ms(motion[i].type) : 0;
+				uint32_t want = (redwood_display_is_on && asked != 0 && asked < period_ms) ?
+				    (asked > shub_min_ms ? asked : shub_min_ms) : period_ms;
+				if (want == motion_ms[id]) {
+					continue;
+				}
+				bool ok = sensor_delay(id, want);
+				if (!ok) {
+					ok = sensor_on(id, want);
+				}
+				say("shub: sensor %u every %u ms (asked %u, display %d): %s\n", id, want, asked, redwood_display_is_on,
+				    ok ? "taken" : "NOT taken");
+				motion_ms[id] = want;
+			}
 		}
 		if (gnss_req_pending) {
 			gnss_do();
@@ -1772,6 +1812,9 @@ redwood_ssp_init(void)
 	PE_parse_boot_argn("shub_sensors", &want_sensors, sizeof(want_sensors));
 	PE_parse_boot_argn("shub_prox_init", &prox_init, sizeof(prox_init));
 	PE_parse_boot_argn("shub_ms", &period_ms, sizeof(period_ms));
+	PE_parse_boot_argn("shub_rate", &shub_rate, sizeof(shub_rate));
+	PE_parse_boot_argn("shub_min_ms", &shub_min_ms, sizeof(shub_min_ms));
+	shub_min_ms = shub_min_ms < 5 ? 5 : shub_min_ms;
 	PE_parse_boot_argn("shub_req_rpc", &req_rpc, sizeof(req_rpc));
 	PE_parse_boot_argn("shub_req_len", &req_len, sizeof(req_len));
 	if (PE_parse_boot_argn("shub_hello", &h, sizeof(h))) {

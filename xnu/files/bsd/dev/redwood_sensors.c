@@ -28,6 +28,7 @@ static uint32_t q_head, q_tail, q_lost;
 static bool q_waiting, made;
 static int q_readers;
 static uint32_t proximity_mode;
+static uint32_t period_ms[4];   /* index REDWOOD_SENSOR_ACCEL..MAG: the period a consumer asked for, ms; 0 none */
 
 uint32_t
 redwood_sensors_proximity_mode(void)
@@ -35,13 +36,33 @@ redwood_sensors_proximity_mode(void)
 	return __atomic_load_n(&proximity_mode, __ATOMIC_RELAXED);
 }
 
+uint32_t
+redwood_sensors_period_ms(uint32_t type)
+{
+	if (type < 1 || type > 3) return 0;
+	return __atomic_load_n(&period_ms[type], __ATOMIC_RELAXED);
+}
+
 static int
 sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int flags, __unused proc_t p)
 {
-	if (cmd != REDWOOD_SENSORS_PROXIMITY) return ENOTTY;
-	if (!(flags & FWRITE)) return EBADF;
-	__atomic_store_n(&proximity_mode, *(uint32_t *)data, __ATOMIC_RELAXED);
-	return 0;
+	if (cmd == REDWOOD_SENSORS_PROXIMITY) {
+		if (!(flags & FWRITE)) return EBADF;
+		__atomic_store_n(&proximity_mode, *(uint32_t *)data, __ATOMIC_RELAXED);
+		return 0;
+	}
+	if (cmd == REDWOOD_SENSORS_PERIOD) {
+		const struct redwood_sensors_period *r = (const struct redwood_sensors_period *)data;
+		uint32_t ms;
+
+		if (!(flags & FWRITE)) return EBADF;
+		if (r->type < 1 || r->type > 3) return EINVAL;
+		ms = r->us == 0 ? 0 : (uint32_t)(((uint64_t)r->us + 999) / 1000);
+		if (ms) ms = ms < 5 ? 5 : ms > 1000 ? 1000 : ms;
+		__atomic_store_n(&period_ms[r->type], ms, __ATOMIC_RELAXED);
+		return 0;
+	}
+	return ENOTTY;
 }
 
 void
@@ -85,7 +106,10 @@ sensors_close(__unused dev_t dev, __unused int flags, __unused int devtype, __un
 	if (q_readers > 0) {
 		q_readers--;
 	}
-	if (!q_readers) __atomic_store_n(&proximity_mode, 0, __ATOMIC_RELAXED);
+	if (!q_readers) {
+		__atomic_store_n(&proximity_mode, 0, __ATOMIC_RELAXED);
+		for (int i = 0; i < 4; i++) __atomic_store_n(&period_ms[i], 0, __ATOMIC_RELAXED);
+	}
 	lck_mtx_unlock(&sensors_lock);
 	return 0;
 }
