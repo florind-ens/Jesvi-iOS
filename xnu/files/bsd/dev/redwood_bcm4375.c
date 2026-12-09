@@ -3217,10 +3217,11 @@ static int sta_ap(const struct redwood_sta_ap *what);
  * a country_abbrev[4], a revision and a ccode[4] (brcmfmac's struct brcmf_fil_country_le; Samsung's dhd,
  * wldev_set_country(): revision -1, the firmware's own for that country, where its table has none). The CLM
  * loaded at the start is what knows the countries: one it does not know is refused by the firmware and nothing
- * changes. NOT TRIED ON A PHONE when written, and a wrong regulatory domain can cost the 5 GHz channels or the
- * link, so it is off as built: kern.redwood.wifi_country=1 turns it on for the run (0: refused as before).
+ * changes. Off as first built (a wrong regulatory domain can cost the 5 GHz channels or the link); tried on the
+ * phone 2026-12-09: wifid's 30 s "Failed to set locale" retries stopped, "RO" reached the firmware, the link
+ * stayed up. So on by default; kern.redwood.wifi_country=0 refuses it again for the run.
  */
-static int wifi_country_on;
+static int wifi_country_on = 1;
 SYSCTL_INT(_kern_redwood, OID_AUTO, wifi_country, CTLFLAG_RW | CTLFLAG_LOCKED, &wifi_country_on, 0,
     "1: wifid's country goes to the firmware (\"country\" iovar); 0: refused");
 
