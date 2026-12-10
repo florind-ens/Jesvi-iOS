@@ -37,8 +37,14 @@ if [ "$(sha $u 2>/dev/null)" != $want_uefi ]; then
 	src=${JESVI_UEFI:-$UEFI_URL}
 	if [ -f "$src" ]; then cp "$src" $u; else curl -fsSL -m 300 -o $u "$src" || die "UEFI: could not download $src (set JESVI_UEFI=file)"; fi
 fi
-[ "$(sha $u)" = $want_uefi ] || die "UEFI: $u is not the reviewed build (sha256 $want_uefi)"
-ok "UEFI (Mu-x1slte.img)"
+if [ "$(sha $u)" = $want_uefi ]; then
+	ok "UEFI (Mu-x1slte.img)"
+elif [ "${JESVI_UEFI_UNREVIEWED:-}" = 1 ]; then
+	# Self-built UEFI (e.g. Mu-Silicium + devices/exynos990/y2s/legacy/uefi-y2s x1sltePkg overlay): accepted on request only.
+	printf '%s  !%s  UEFI: %s is NOT the reviewed build (sha256 %s, want %s): JESVI_UEFI_UNREVIEWED=1, untested\n' "$R" "$N" "$u" "$(sha $u)" "$want_uefi"
+else
+	die "UEFI: $u is not the reviewed build (sha256 $want_uefi); set JESVI_UEFI_UNREVIEWED=1 to use a self-built one"
+fi
 
 d=inputs/x1slte/boot-dtb.img
 if [ ! -s $d ]; then
