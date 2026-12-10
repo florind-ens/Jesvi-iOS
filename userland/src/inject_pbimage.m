@@ -1,5 +1,5 @@
 /*
- * libredwood-pbimage.dylib: two fixes for the pictures PosterBoard makes (x1slte, 2026-12-08).
+ * libredwood-pbimage.dylib: three fixes for the pictures PosterBoard makes (x1slte, 2026-12-08, -10).
  *
  * 1. Its picture of a view, drawn without Metal.
  *
@@ -29,6 +29,15 @@
  * The save now goes to a file of its own beside the snapshot and is renamed over it. A mapping made
  * before the rename keeps the file it was made of, whole, and one made after it sees the new one.
  *
+ * 3. Its snapshot files, marked as what they hold.
+ *
+ * Settings > Wallpaper showed the current home-screen picture as plain magenta. PosterBoard's snapshots are
+ * ATX files saved with kCGImagePropertyASTCPreTwiddle: ImageIO names their chunk "astc" and sets the twelfth
+ * word of HEAD, meaning the blocks are already in the GPU's shuffled order. Here they are not: the blocks are
+ * in plain row order (byte for byte what a Mac writes as "ASTC"). The GPU takes them as they are, but
+ * ImageIO's own reader goes by the mark and draws magenta. So the saved file is marked as plain, before the
+ * rename, and only if its block data has exactly the size of a plain 4x4 picture.
+ *
  * Loaded through kern.exec_inject (the inject list in userland/build.sh: "/redwood/lib/libredwood-pbimage.dylib PosterBoard").
  */
 #import <Metal/Metal.h>
@@ -36,9 +45,11 @@
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 #define FRAMEWORK "/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard"
@@ -111,6 +122,46 @@ typedef id (*pbimage_save)(id, SEL, CGImageRef, NSError **);
 
 static pbimage_save save_original;
 
+/* a saved snapshot whose mark says "shuffled blocks" is marked as plain (the third fix above) */
+static void
+pbimage_mark_plain(const char *path)
+{
+	static _Atomic int said;
+	uint8_t start[100], chunk[12];
+	uint32_t head[21], length, held, plain = 0;
+	off_t at = 8;
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+
+	if (fd < 0) {
+		return;
+	}
+	/* the signature, then the first chunk: HEAD, 21 words */
+	if (pread(fd, start, sizeof(start), 0) == (ssize_t)sizeof(start) && memcmp(start, "AAPL\r\n\x1a\n", 8) == 0 &&
+	    memcmp(start + 12, "HEAD", 4) == 0) {
+		memcpy(head, start + 16, sizeof(head));
+		/* ASTC 4x4, and marked as shuffled */
+		if (head[4] == 0x93b0 && head[12] == 1 && head[6] <= 16384 && head[7] <= 16384) {
+			plain = (head[6] + 3) / 4 * ((head[7] + 3) / 4) * 16;
+		}
+	}
+	/* each chunk: length, name, body; the blocks' body begins with their size */
+	while (plain != 0 && pread(fd, chunk, sizeof(chunk), at) == (ssize_t)sizeof(chunk)) {
+		memcpy(&length, chunk, 4);
+		memcpy(&held, chunk + 8, 4);
+		if (memcmp(chunk + 4, "astc", 4) == 0) {
+			const uint32_t none = 0;
+
+			if (held == plain && length == plain + 4 && pwrite(fd, "ASTC", 4, at + 4) == 4 &&
+			    pwrite(fd, &none, 4, 16 + 12 * 4) == 4 && atomic_fetch_add(&said, 1) == 0) {
+				NSLog(@"redwood: snapshots are marked as holding plain ASTC blocks");
+			}
+			break;
+		}
+		at += 8 + (off_t)length;
+	}
+	(void)close(fd);
+}
+
 /* -[PBUIImageEncoder saveImage:error:]: the same save, into a file beside the snapshot, then renamed over it */
 static id
 pbimage_save_image(id<RedwoodImageEncoder> self, SEL _cmd, CGImageRef image, NSError **error)
@@ -148,6 +199,9 @@ pbimage_save_image(id<RedwoodImageEncoder> self, SEL _cmd, CGImageRef image, NSE
 		NSLog(@"redwood: two saves of %@ at once: each one replaces the file whole", url.lastPathComponent);
 	}
 	result = save_original(twin, _cmd, image, error);
+	if (result != nil) {
+		pbimage_mark_plain(beside.fileSystemRepresentation);
+	}
 	if (result != nil && rename(beside.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {
 		if (error != NULL) {
 			*error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
