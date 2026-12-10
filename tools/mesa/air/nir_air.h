@@ -117,6 +117,7 @@ struct air_resource {
                       * index this frontend allocated: see argbuf_set below */
    unsigned size;    /* air.buffer_size when given, else 0 */
    bool read, write;
+   bool unused;      /* air.arg_unused: declared and never touched, so nothing need be bound */
    unsigned param;   /* the entry point's parameter; ~0u for an inline sampler */
    const char *name; /* air.arg_name */
    const char *type_name;

@@ -648,6 +648,39 @@ fc_defined_op(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+/* air.sincos.<type>(x, ptr to the cosine), and air.fast_sincos
+ *
+ * Metal's `sin = sincos(x, cos)`: the sine is the result and the cosine is
+ * written through the second argument. Here for fc_defined_op's reason -- that
+ * argument is a pointer, and math_op would ask for it as a number. The Pride
+ * wallpaper (PridePoster's ribbonVertex) was black for want of it.
+ */
+static bool
+sincos_op(struct air_ctx *c, const struct air_inst *in)
+{
+   if (in->num_operands != 3)
+      return air_error(c, "intrinsic: air.sincos of %u arguments", in->num_operands - 1);
+   nir_def *x = air_get_ssa(c, in->operands[1]);
+   struct air_val *p = air_get(c, in->operands[2]);
+   if (!x || !p)
+      return false;
+   if (p->kind != AIR_VAL_PTR)
+      return air_error(c, "intrinsic: air.sincos with a cosine that is not written "
+                          "through a plain pointer");
+
+   /* the same forms, and the same fast math, as math_op's sin and cos */
+   bool was_exact = c->b.exact;
+   c->b.exact = false;
+   nir_def *s = nir_fsin(&c->b, x);
+   nir_def *k = nir_fcos(&c->b, x);
+   c->b.exact = was_exact;
+
+   if (!air_store_ptr(c, p->ptr, k, 0))
+      return false;
+   air_set(c, &in->base, air_val_ssa(c, s));
+   return true;
+}
+
 /* -- atomics ------------------------------------------------------------ */
 
 static bool
@@ -2003,6 +2036,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
 
    if (!strcmp(n.part[0], "is_function_constant_defined"))
       return fc_defined_op(c, in);
+   if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos"))
+      return sincos_op(c, in);
    if (n.num >= 2 && !strcmp(n.part[0], "wg") && !strcmp(n.part[1], "barrier"))
       return barrier_op(c, in, SCOPE_WORKGROUP);
    if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))

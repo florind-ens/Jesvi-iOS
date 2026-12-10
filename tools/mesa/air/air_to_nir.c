@@ -192,11 +192,8 @@ param_glsl_type(struct air_ctx *c, const struct air_type *t)
                            air_nir_components(t));
 }
 
-/* Whether a struct member is a number this frontend can hand through a
- * function parameter -- a scalar or a vector of one. Everything else takes no
- * parameter: an array, a nested struct, a pointer. In practice the one that
- * occurs is the tail padding Metal's compiler puts on a vertex-output struct
- * (`[8 x i8]`), which the shader never writes and the caller never reads.
+/* Whether a type is a number this frontend can hand through a function
+ * parameter -- a scalar or a vector of one.
  */
 static bool
 ret_member_is_number(const struct air_type *m)
@@ -205,6 +202,38 @@ ret_member_is_number(const struct air_type *m)
       return false;
    const struct air_type *sc = air_type_scalar(m);
    return sc->kind == AIR_TYPE_INT || air_type_is_float(sc);
+}
+
+/* The numbers inside a returned struct, depth first, into `out` unless it is
+ * NULL; returns how many. Each takes one out-parameter. A pointer takes none,
+ * and neither does an array of bytes: that is the tail padding Metal's compiler
+ * puts on a vertex-output struct (`[8 x i8]`), which the shader never writes and
+ * the caller never reads.
+ */
+static bool
+ret_is_nested(const struct air_type *t)
+{
+   if (t->kind == AIR_TYPE_ARRAY)
+      return !(t->elem->kind == AIR_TYPE_INT && air_type_bit_size(t->elem) == 8);
+   return t->kind == AIR_TYPE_STRUCT;
+}
+
+static unsigned
+ret_numbers(const struct air_type *t, const struct air_type **out)
+{
+   if (ret_member_is_number(t)) {
+      if (out)
+         *out = t;
+      return 1;
+   }
+   if (!ret_is_nested(t))
+      return 0;
+   unsigned n = 0;
+   unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+   for (unsigned i = 0; i < count; i++)
+      n += ret_numbers(t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
+                       out ? out + n : NULL);
+   return n;
 }
 
 static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
@@ -336,7 +365,19 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
          unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
          struct air_val *v = air_val_agg(c, n);
-         /* fields stay NONE until insertvalue puts something there */
+         /* Numbers stay NONE until insertvalue puts something there. A struct or
+          * an array inside is made now, because insertvalue may name a number in
+          * it directly (`insertvalue %struct.Particle undef, float %x, 0, 0`).
+          */
+         for (unsigned i = 0; i < n; i++) {
+            const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem;
+            if (et->kind != AIR_TYPE_STRUCT && et->kind != AIR_TYPE_ARRAY)
+               continue;
+            struct air_constant u = { .base = { .kind = AIR_VALUE_CONSTANT, .type = et },
+                                      .ckind = AIR_CONST_UNDEF };
+            if (!(v->elems[i] = air_constant_val(c, &u)))
+               return NULL;
+         }
          return v;
       }
       if (t->kind == AIR_TYPE_POINTER) {
@@ -927,6 +968,7 @@ add_resource(struct air_ctx *c, enum air_resource_kind kind, unsigned index, uns
 
    info->resources[info->num_resources] = (struct air_resource) {
       .kind = kind, .index = index, .size = size, .read = read, .write = write,
+      .unused = md_key(node, "air.arg_unused") >= 0,
       .param = param,
       .name = name,
       .type_name = md_key_str(node, "air.arg_type_name"),
@@ -2742,6 +2784,55 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/* Store a returned struct through its out-parameters, taken in ret_numbers's
+ * order from `*which` on. A number the callee left out of its insertvalue chain
+ * is undef -- Metal's own vertex-output structs leave their padding field
+ * exactly that way -- so this is the normal case and not a defect.
+ */
+static bool
+store_returned(struct air_ctx *c, const struct air_type *t, const struct air_val *v,
+               unsigned *which)
+{
+   if (ret_member_is_number(t)) {
+      nir_deref_instr *to = c->ret_fields[(*which)++];
+      if (!v)
+         return true;
+      if (v->kind != AIR_VAL_SSA)
+         return air_error(c, "instruction: number %u of a returned struct is not a "
+                             "number, from a function called in the module", *which - 1);
+      nir_store_deref(&c->b, to, v->def, nir_component_mask(v->def->num_components));
+      return true;
+   }
+   if (!ret_is_nested(t))
+      return true;
+   unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+   if (v && (v->kind != AIR_VAL_AGG || v->num_elems != count))
+      return air_error(c, "instruction: a returned struct that was never built, "
+                          "from a function called in the module");
+   for (unsigned i = 0; i < count; i++)
+      if (!store_returned(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
+                          v ? v->elems[i] : NULL, which))
+         return false;
+   return true;
+}
+
+/* ... and the caller's half: the same struct, read back from its locals */
+static struct air_val *
+load_returned(struct air_ctx *c, const struct air_type *t, nir_variable **fields,
+              unsigned *which)
+{
+   if (ret_member_is_number(t))
+      return air_val_ssa(c, nir_load_var(&c->b, fields[(*which)++]));
+   if (!ret_is_nested(t))
+      return NULL;   /* what an extractvalue of an undef field already reads */
+   unsigned count = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
+   struct air_val *agg = air_val_agg(c, count);
+   for (unsigned i = 0; i < count; i++)
+      agg->elems[i] = load_returned(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
+                                    fields, which);
+   return agg;
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -2755,29 +2846,12 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
     * caller passed, because a NIR call has no destination. The entry point
     * has no such parameter and its return is its render targets, below.
     */
-   if (c->num_ret_fields) {
-      /* A callee returning a struct: one out-parameter per member, because a
-       * NIR parameter carries a number and a struct here is a tree of values.
-       * The members with no parameter are the ones nothing can read (see
-       * ret_fields in air_private.h), and a member the callee left out of its
-       * insertvalue chain is undef -- Metal's own vertex-output structs leave
-       * their padding field exactly that way, so this is the normal case and
-       * not a defect.
+   if (c->ret_struct) {
+      /* A callee returning a struct: one out-parameter per number in it, because
+       * a NIR parameter carries a number and a struct here is a tree of values.
        */
-      if (v->kind != AIR_VAL_AGG || v->num_elems != c->num_ret_fields)
-         return air_error(c, "instruction: a returned struct that was never built, "
-                             "from a function called in the module");
-      for (unsigned i = 0; i < v->num_elems; i++) {
-         if (!c->ret_fields[i] || !v->elems[i])
-            continue;
-         if (v->elems[i]->kind != AIR_VAL_SSA)
-            return air_error(c, "instruction: field %u of a returned struct is not a "
-                                "number, from a function called in the module", i);
-         nir_def *d = v->elems[i]->def;
-         nir_store_deref(&c->b, c->ret_fields[i], d,
-                         nir_component_mask(d->num_components));
-      }
-      return true;
+      unsigned which = 0;
+      return store_returned(c, c->ret_struct, v, &which);
    }
    if (c->ret_deref) {
       nir_def *d = air_get_ssa(c, in->operands[0]);
@@ -2947,7 +3021,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
 
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
-   /* A struct return takes one out-parameter per member rather than one for the
+   /* A struct return takes one out-parameter per number in it rather than one for the
     * whole value. Four of QuartzCore's vertex shaders are nothing but a wrapper
     * around such a function -- `tail call fastcc`, then extractvalue of each
     * field -- and before this they stopped at the call with "an aggregate where
@@ -2955,12 +3029,12 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * returned struct as a register.
     */
    bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
-   unsigned nret = 0;
+   const struct air_type **ret_types = NULL;
+   unsigned nret = has_ret;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++)
-         nret += ret_member_is_number(rt->members[i]);
-   } else if (has_ret) {
-      nret = 1;
+      nret = ret_numbers(rt, NULL);
+      ret_types = rzalloc_array(c->mem_ctx, const struct air_type *, MAX2(nret, 1));
+      ret_numbers(rt, ret_types);
    }
    unsigned nparams = f->num_args + nret;
    nir_function *fn = nir_function_create(c->nir, f->base.name ? f->base.name : "callee");
@@ -2971,14 +3045,12 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    unsigned idx = 0;
    const struct glsl_type *ret_glsl = NULL;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
+      for (unsigned i = 0; i < nret; i++) {
          fn->params[idx++] = (nir_parameter){
             .num_components = 1, .bit_size = 32,
             .is_return = true,
             .mode = nir_var_function_temp,
-            .type = param_glsl_type(c, rt->members[i]),
+            .type = param_glsl_type(c, ret_types[i]),
          };
       }
    } else if (has_ret) {
@@ -3018,7 +3090,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
                      *sp = c->phi_cursors, *sr = c->phi_regs;
    nir_deref_instr *saved_ret = c->ret_deref;
    nir_deref_instr **saved_ret_fields = c->ret_fields;
-   unsigned saved_num_ret_fields = c->num_ret_fields;
+   const struct air_type *saved_ret_struct = c->ret_struct;
    /* a constant of the caller is a def of the caller's impl, so the place
     * constants are built belongs to the function being translated, like the
     * values table above */
@@ -3038,7 +3110,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->const_cursor = nir_before_impl(c->b.impl);
    c->ret_deref = NULL;
    c->ret_fields = NULL;
-   c->num_ret_fields = 0;
+   c->ret_struct = NULL;
 
    /* this function's own globals, built in its own builder */
    materialise_globals(c);
@@ -3049,17 +3121,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * call's source at inline time and nir_opt_deref removes the cast afterwards.
     */
    if (ret_struct) {
-      c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *,
-                                    MAX2(rt->num_members, 1));
-      c->num_ret_fields = rt->num_members;
-      unsigned p = 0;
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
+      c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *, MAX2(nret, 1));
+      c->ret_struct = rt;
+      for (unsigned i = 0; i < nret; i++) {
          c->ret_fields[i] =
-            nir_build_deref_cast(&c->b, nir_load_param(&c->b, p++),
+            nir_build_deref_cast(&c->b, nir_load_param(&c->b, i),
                                  nir_var_function_temp,
-                                 param_glsl_type(c, rt->members[i]), 0);
+                                 param_glsl_type(c, ret_types[i]), 0);
       }
    } else if (has_ret) {
       c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
@@ -3094,7 +3162,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->const_cursor = saved_consts;
    c->ret_deref = saved_ret;
    c->ret_fields = saved_ret_fields;
-   c->num_ret_fields = saved_num_ret_fields;
+   c->ret_struct = saved_ret_struct;
    return ok ? fn : NULL;
 }
 
@@ -3147,21 +3215,20 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
 
    nir_variable *tmp = NULL;
-   /* One local per member for a struct return, in the member order
-    * translate_callee made its parameters from; the ones with no parameter stay
-    * NULL and the aggregate's element for them stays NULL too, which is the
-    * same thing an extractvalue of an undef field already reads.
+   /* One local per number for a struct return, in the order translate_callee
+    * made its parameters from.
     */
-   nir_variable **fields = ret_struct ?
-      rzalloc_array(c->mem_ctx, nir_variable *, MAX2(rt->num_members, 1)) : NULL;
+   unsigned nfields = ret_struct ? ret_numbers(rt, NULL) : 0;
+   const struct air_type **field_types =
+      rzalloc_array(c->mem_ctx, const struct air_type *, MAX2(nfields, 1));
+   nir_variable **fields = rzalloc_array(c->mem_ctx, nir_variable *, MAX2(nfields, 1));
    nir_call_instr *call = nir_call_instr_create(c->nir, fn);
    unsigned idx = 0;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
+      ret_numbers(rt, field_types);
+      for (unsigned i = 0; i < nfields; i++) {
          fields[i] = nir_local_variable_create(c->b.impl,
-                                               param_glsl_type(c, rt->members[i]),
+                                               param_glsl_type(c, field_types[i]),
                                                "callret");
          call->params[idx++] =
             nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
@@ -3187,11 +3254,8 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    nir_builder_instr_insert(&c->b, &call->instr);
 
    if (ret_struct) {
-      struct air_val *agg = air_val_agg(c, rt->num_members);
-      for (unsigned i = 0; i < rt->num_members; i++)
-         if (fields[i])
-            agg->elems[i] = air_val_ssa(c, nir_load_var(&c->b, fields[i]));
-      air_set(c, &in->base, agg);
+      unsigned which = 0;
+      air_set(c, &in->base, load_returned(c, rt, fields, &which));
    } else if (has_ret) {
       air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
    }
@@ -3806,6 +3870,61 @@ materialise_globals(struct air_ctx *c)
    }
 }
 
+/* Write a constant's numbers at `offset` of scratch memory, by the layout the
+ * module's own loads use. Undef parts are left alone.
+ */
+static bool
+store_table(struct air_ctx *c, const struct air_type *t, const struct air_val *v,
+            unsigned offset)
+{
+   if (!v)
+      return true;
+   if (v->kind == AIR_VAL_SSA) {
+      struct air_ptr p = { .class = AIR_PTR_SCRATCH, .pointee = t,
+                           .offset = nir_imm_int(&c->b, offset) };
+      return air_store_ptr(c, p, v->def, 0);
+   }
+   if (v->kind != AIR_VAL_AGG)
+      return air_error(c, "interface: a constant table of something that is not a number");
+   for (unsigned i = 0; i < v->num_elems; i++) {
+      bool is_struct = t->kind == AIR_TYPE_STRUCT;
+      const struct air_type *et = is_struct ? t->members[i] : t->elem;
+      unsigned at = is_struct ? air_struct_member_offset(c->m, t, i)
+                              : i * air_type_alloc_size(c->m, et);
+      if (!store_table(c, et, v->elems[i], offset + at))
+         return false;
+   }
+   return true;
+}
+
+/* The module's constant tables (`constant half3 colours[11] = {...}`). They live in
+ * scratch like any other program-scope variable, so their contents have to be put
+ * there before the body reads them; until this was done every such table read as
+ * zero, and the Pride wallpaper's confetti came out black. Panfrost has no
+ * load_constant, and the tables of Apple's shaders are small: 512 bytes is the
+ * largest common one.
+ *
+ * Only a true constant. A `global` with a value is a function constant's variable,
+ * which its static initializer writes.
+ */
+static void
+write_constant_tables(struct air_ctx *c)
+{
+   for (unsigned i = 0; i < c->m->num_globals && !c->error[0]; i++) {
+      const struct air_global_plan *pl = &c->global_plan[i];
+      const struct air_global *g = c->m->globals[i];
+      if (pl->skip || pl->class != AIR_PTR_SCRATCH || !g->is_const || !g->init)
+         continue;
+      struct air_val *v = air_get(c, g->init);
+      if (!v)
+         return;
+      if (val_holds_ptr(v))
+         continue;   /* a metal::sampler: resolved where it is used, never read */
+      if (!store_table(c, g->value_type, v, pl->offset))
+         return;
+   }
+}
+
 /* The functions of @llvm.global_ctors, inlined at the top of the entry point:
  * this is where a function constant turns into the program-scope variable the
  * body reads (AV1SW computes kPixelShift from kBitDepth that way).
@@ -4022,6 +4141,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    }
    if (!c.error[0])
       materialise_globals(&c);
+   if (!c.error[0])
+      write_constant_tables(&c);
    if (!c.error[0])
       run_static_initializers(&c);
 

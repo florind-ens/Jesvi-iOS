@@ -21,6 +21,10 @@ Source: `tools/mesa/air/` (compiler + `libredwoodair.dylib`) and `userland/src/r
 | `pixel format 25`, `'1C0h'` | CoreVideo codes `L00h`/`1C0h` (R16F), `L00f`/`1C0f` (R32F), `2C0h` (RG16F), `RGfA` (RGBA32F), `L008` (R8) |
 | `air.pack.unorm4x8.v4f16`, `bitcast 1 x 32 bits to 4 x 8 bits` | `air.pack.{u,s}norm{4x8,2x16}`; any same-size bitcast repacking (`nir_extract_bits`) |
 | `samples texture 1 ... made without MTLTextureUsageShaderRead` | served (noted once), as Apple's GPUs do |
+| Pride wallpapers black: `a pointer where a number belongs` (`air.sincos`), `an aggregate index out of its value` | `air.sincos` writes its cosine through the pointer; arrays and structs inside an undef or a returned struct are translated (test: `tools/air/nestedret.ll`) |
+| ... then `ribbonFragment reads buffer 0 and 0 buffers were bound` | a buffer argument marked `air.arg_unused` may be left unbound |
+| ... then `cannot use MTLPixelFormatDepth16Unorm of 2 samples per pixel` | 2 samples per pixel become 4 where the GPU driver has no 2 (Panfrost), for textures and pipelines alike |
+| ... then every colour black | a shader's constant tables (`constant half3 c[11] = {...}`) are written to scratch before the body; they read as zero before, in 160 system shaders |
 
 Check: `proposals/metal-per-process/citest.m` runs 7 CoreImage filters; on the phone they now give
 the same pixels as macOS (blur edge differs by 1-2). `mtlk.m` runs MPS's

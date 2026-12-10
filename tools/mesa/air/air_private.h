@@ -159,17 +159,17 @@ struct air_ctx {
    nir_deref_instr *ret_deref;
 
    /* ... and, for a callee whose return type is a STRUCT, one out-parameter per
-    * member instead of one for the whole value: a NIR function parameter
+    * number in it instead of one for the whole value: a NIR function parameter
     * carries a number, and a struct is a tree of values in this translator and
-    * never a NIR value at all. ret_fields is indexed by the AIR member number
-    * and is NULL for a member that is not a number -- the `[8 x i8]` tail
-    * padding that Metal's own vertex-output structs carry, which takes no
-    * parameter because nothing may read or write it. num_ret_fields is
-    * non-zero only while such a callee is being translated, and that is how
-    * emit_return tells this case from the scalar one.
+    * never a NIR value at all. ret_fields has one entry per number inside the
+    * struct, in the order ret_numbers counts them -- nested structs and arrays
+    * included, the `[8 x i8]` tail padding of Metal's own vertex-output structs
+    * not. ret_struct is the struct's type, set only while such a callee is being
+    * translated, and that is how emit_return tells this case from the scalar
+    * one.
     */
    nir_deref_instr **ret_fields;
-   unsigned num_ret_fields;
+   const struct air_type *ret_struct;
 
    /* What each module global resolves to, decided once (plan_globals) and
     * turned into a value in whichever function needs it (materialise_globals).

@@ -1360,6 +1360,26 @@ struct rwa_surface_import {
 };
 #define IMPORT_KIND(import) ((import)->kind ? (import)->kind : "IOSurface")
 
+/* The samples per pixel an attachment or a pass gets for the count Metal asked, 0
+ * meaning 1. Panfrost has 1 and 4 and no 2 (panfrost_is_format_supported), so 2 is
+ * rounded up, which is what Mesa's own GL does with it. Textures and pipelines both ask
+ * here, so they go on agreeing. Every other count is the back end's to take or refuse.
+ */
+static unsigned
+gpu_samples(struct rwa_device *device, unsigned asked)
+{
+   struct pipe_screen *screen = device->screen;
+
+   if (asked != 2)
+      return asked ? asked : 1;
+   if (!screen->is_format_supported(screen, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_TEXTURE_2D,
+                                    2, 2, PIPE_BIND_RENDER_TARGET) &&
+       screen->is_format_supported(screen, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_TEXTURE_2D,
+                                   4, 4, PIPE_BIND_RENDER_TARGET))
+      return 4;
+   return 2;
+}
+
 static struct rwa_texture *
 texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
                  const struct rwa_surface_import *import, char *why, size_t why_size)
@@ -1386,7 +1406,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    unsigned depth = shape->depth ? shape->depth : 1;
    unsigned layers = shape->array_length ? shape->array_length : 1;
    unsigned mips = shape->mip_levels ? shape->mip_levels : 1;
-   unsigned samples = shape->sample_count ? shape->sample_count : 1;
+   unsigned samples = gpu_samples(device, shape->sample_count);
 
    const char *type_name = texture_type_name(shape->type);
    if (!type_name) {
@@ -4060,7 +4080,13 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
          struct rwa_buffer *b = mbuffer;
 
          if (!member) {
-            if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
+            bool bound = r->index < bindings->buffer_count && bindings->buffers[r->index];
+
+            /* an argument the shader never touches may be left empty: PridePoster's
+             * ribbonFragment declares a brightness and is drawn without one */
+            if (!bound && r->unused)
+               break;
+            if (!bound) {
                say(why, why_size, "%s reads buffer %u and %u buffer%s bound", name,
                    r->index, bindings->buffer_count,
                    bindings->buffer_count == 1 ? " was" : "s were");
@@ -4353,7 +4379,9 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          switch (r->kind) {
          case AIR_RESOURCE_DEVICE_BUFFER:
          case AIR_RESOURCE_CONSTANT_BUFFER:
-            b = bindings->buffers[r->index];
+            b = r->index < bindings->buffer_count ? bindings->buffers[r->index] : NULL;
+            if (!b)
+               continue;   /* only an unused one gets here empty: check_bindings */
             /* and Metal's own offset on it, which check_bindings has already judged */
             if (direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
                                      why_size) != 0)
@@ -7310,7 +7338,7 @@ rwa_render_create(struct rwa_device *device,
     * six multisample fragment shaders of AppleMetalGLRenderer get something defined to
     * read.
     */
-   unsigned samples = shape->sample_count ? shape->sample_count : 1;
+   unsigned samples = gpu_samples(device, shape->sample_count);
    /*
     * The depth/stencil attachment's format. Metal's pipeline descriptor has two
     * properties and one texture behind them (air_metal.h), so the two have to name the
@@ -7416,6 +7444,7 @@ rwa_render_create(struct rwa_device *device,
    render->device = device;
    render->mem_ctx = ralloc_context(NULL);
    render->shape = *shape;
+   render->shape.sample_count = samples;   /* as the attachments were made */
    /* the caller's arrays: read during creation only, never kept */
    render->shape.vertex_constants = render->shape.fragment_constants = NULL;
    render->shape.vertex_constant_count = render->shape.fragment_constant_count = 0;
