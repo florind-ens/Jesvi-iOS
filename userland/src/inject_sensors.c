@@ -524,6 +524,29 @@ micros(uint64_t absolute)
 	return absolute * timebase.numer / timebase.denom / 1000;
 }
 
+/*
+ * The time of a motion sample for its HID event: the hub's, which are evenly spaced and in the phone's own clock (the
+ * kernel gives it to the hub, send_time()). The kernel's stamp is when it fetched the sample, and it looks for samples
+ * every 4 ms only (100 ms with the display off), so those stamps are uneven; iOS drops a sample stamped sooner after
+ * the last one than the interval asked for. The kernel's stamp is kept where the hub's cannot be right: none, ahead of
+ * the fetch, over half a second old, or not after the last one of that sensor.
+ */
+static uint64_t
+sample_time(const struct redwood_sensor_sample *s)
+{
+	static uint64_t last[4];
+	uint64_t at = s->hub_ns / timebase.numer * timebase.denom + s->hub_ns % timebase.numer * timebase.denom / timebase.numer;
+
+	if (s->type >= sizeof(last) / sizeof(last[0])) {
+		return s->time;
+	}
+	if (s->hub_ns == 0 || at > s->time || micros(s->time - at) > 500000 || at <= last[s->type]) {
+		at = s->time;
+	}
+	last[s->type] = at;
+	return at;
+}
+
 /* Port-side automatic luminance bridge. The stock controller receives TrustedLux
  * but its automatic ramp does not reach the backlight on this platform. Keep
  * Apple's setting, display-off state and DisplayNitsKey output API; only the
@@ -771,20 +794,20 @@ sensors_thread(void *arg)
 
 			orientation_from(x, y, z, now_us);
 			if (sensor.accel != NULL) {
-				send(sensor.accel, sensor.accel_made, IOHIDEventCreateAccelerometerEvent(NULL, s.time, x, y, z, 0),
-				    HID_EVENT_ACCELEROMETER);
+				send(sensor.accel, sensor.accel_made, IOHIDEventCreateAccelerometerEvent(NULL, sample_time(&s),
+				    x, y, z, 0), HID_EVENT_ACCELEROMETER);
 			}
 			break;
 		}
 		case REDWOOD_SENSOR_GYRO:
 			if (sensor.gyro != NULL) {
-				send(sensor.gyro, sensor.gyro_made, IOHIDEventCreateGyroEvent(NULL, s.time, s.v[0] * gyro_k,
+				send(sensor.gyro, sensor.gyro_made, IOHIDEventCreateGyroEvent(NULL, sample_time(&s), s.v[0] * gyro_k,
 				    s.v[1] * gyro_k, s.v[2] * gyro_k, 0), HID_EVENT_GYRO);
 			}
 			break;
 		case REDWOOD_SENSOR_MAG:
 			if (sensor.compass != NULL) {
-				send(sensor.compass, sensor.compass_made, IOHIDEventCreateCompassEvent(NULL, s.time, s.v[0] * mag_k,
+				send(sensor.compass, sensor.compass_made, IOHIDEventCreateCompassEvent(NULL, sample_time(&s), s.v[0] * mag_k,
 				    s.v[1] * mag_k, s.v[2] * mag_k, 0), HID_EVENT_COMPASS);
 			}
 			break;
