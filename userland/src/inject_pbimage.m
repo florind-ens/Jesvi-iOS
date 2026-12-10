@@ -38,25 +38,24 @@
  * ImageIO's own reader goes by the mark and draws magenta. So the saved file is marked as plain, before the
  * rename, and only if its block data has exactly the size of a plain 4x4 picture.
  *
- * 4. Its picture for the lock card in Settings, when that comes out white.
+ * 4. The snapshot files saved before the third fix.
  *
- * Settings > Wallpaper showed the current lock screen as a blank white card. For it PosterBoard answers with
- * its SNAPSHOT_EDITING_CONFIRMATION picture, drawn when asked, and here that is white from edge to edge (why
- * is not known; the home card is made another way and is right). So a reply for the lock screen whose picture
- * is nothing but white gets the configuration's saved lock snapshot instead, drawn at the same size: the
- * wallpaper, without the clock. Any other picture is passed on as it is.
+ * Settings > Wallpaper showed the current lock screen as a blank white card. That picture,
+ * SNAPSHOT_EDITING_CONFIRMATION, is a saved file too, in the process's temporary directory, where it outlives a
+ * restart of the phone. It had been saved with the wrong mark, so PosterBoard read it as white and, having a
+ * file, never drew it again; the blocks in it were right. So when PosterBoard starts, the snapshots it finds in
+ * its store and in its temporary directory are marked the same way, before it reads any. Only its own
+ * SNAPSHOT_ files: RuntimeSnapshot-*.atx is written and read by something else, which takes the mark as it is.
  *
  * Loaded through kern.exec_inject (the inject list in userland/build.sh: "/redwood/lib/libredwood-pbimage.dylib PosterBoard").
  */
-#import <IOSurface/IOSurfaceObjC.h>
-#import <IOSurface/IOSurfaceRef.h>
-#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fts.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -65,7 +64,6 @@
 
 #define FRAMEWORK "/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard"
 #define PAPERBOARDUI "/System/Library/PrivateFrameworks/PaperBoardUI.framework/PaperBoardUI"
-#define SERVICES "/System/Library/PrivateFrameworks/PosterBoardServices.framework/PosterBoardServices"
 
 /* what this file uses of PBUIImageEncoder */
 @protocol RedwoodImageEncoder
@@ -134,18 +132,18 @@ typedef id (*pbimage_save)(id, SEL, CGImageRef, NSError **);
 
 static pbimage_save save_original;
 
-/* a saved snapshot whose mark says "shuffled blocks" is marked as plain (the third fix above) */
-static void
+/* a saved snapshot whose mark says "shuffled blocks" is marked as plain (the third fix above); YES if it was changed */
+static BOOL
 pbimage_mark_plain(const char *path)
 {
-	static _Atomic int said;
+	BOOL marked = NO;
 	uint8_t start[100], chunk[12];
 	uint32_t head[21], length, held, plain = 0;
 	off_t at = 8;
 	int fd = open(path, O_RDWR | O_CLOEXEC);
 
 	if (fd < 0) {
-		return;
+		return NO;
 	}
 	/* the signature, then the first chunk: HEAD, 21 words */
 	if (pread(fd, start, sizeof(start), 0) == (ssize_t)sizeof(start) && memcmp(start, "AAPL\r\n\x1a\n", 8) == 0 &&
@@ -163,15 +161,14 @@ pbimage_mark_plain(const char *path)
 		if (memcmp(chunk + 4, "astc", 4) == 0) {
 			const uint32_t none = 0;
 
-			if (held == plain && length == plain + 4 && pwrite(fd, "ASTC", 4, at + 4) == 4 &&
-			    pwrite(fd, &none, 4, 16 + 12 * 4) == 4 && atomic_fetch_add(&said, 1) == 0) {
-				NSLog(@"redwood: snapshots are marked as holding plain ASTC blocks");
-			}
+			marked = held == plain && length == plain + 4 && pwrite(fd, "ASTC", 4, at + 4) == 4 &&
+			    pwrite(fd, &none, 4, 16 + 12 * 4) == 4;
 			break;
 		}
 		at += 8 + (off_t)length;
 	}
 	(void)close(fd);
+	return marked;
 }
 
 /* -[PBUIImageEncoder saveImage:error:]: the same save, into a file beside the snapshot, then renamed over it */
@@ -179,7 +176,7 @@ static id
 pbimage_save_image(id<RedwoodImageEncoder> self, SEL _cmd, CGImageRef image, NSError **error)
 {
 	static _Atomic unsigned serial;
-	static _Atomic int said;
+	static _Atomic int said, said_marked;
 	static NSMutableSet *storing;
 	static dispatch_once_t once;
 	NSURL *url = [self url], *beside;
@@ -211,8 +208,8 @@ pbimage_save_image(id<RedwoodImageEncoder> self, SEL _cmd, CGImageRef image, NSE
 		NSLog(@"redwood: two saves of %@ at once: each one replaces the file whole", url.lastPathComponent);
 	}
 	result = save_original(twin, _cmd, image, error);
-	if (result != nil) {
-		pbimage_mark_plain(beside.fileSystemRepresentation);
+	if (result != nil && pbimage_mark_plain(beside.fileSystemRepresentation) && atomic_fetch_add(&said_marked, 1) == 0) {
+		NSLog(@"redwood: snapshots are marked as holding plain ASTC blocks");
 	}
 	if (result != nil && rename(beside.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {
 		if (error != NULL) {
@@ -253,134 +250,40 @@ pbimage_hook_save(void)
 	save_original = (pbimage_save)method_setImplementation(method, (IMP)pbimage_save_image);
 }
 
-/* is the reply's picture nothing but white? */
-static BOOL
-pbimage_all_white(IOSurface *surface)
+/* mark the snapshots under `root` that were saved before their marks were corrected (the fourth fix above) */
+static unsigned
+pbimage_mark_saved(NSString *root)
 {
-	const uint8_t *base;
-	BOOL white = YES;
+	char *roots[] = { (char *)root.fileSystemRepresentation, NULL };
+	unsigned marked = 0;
+	FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR | FTS_NOSTAT, NULL);
+	FTSENT *entry;
 
-	if (surface.pixelFormat != 'BGRA' || [surface lockWithOptions:kIOSurfaceLockReadOnly seed:NULL] != 0) {
-		return NO;
+	if (tree == NULL) {
+		return 0;
 	}
-	base = surface.baseAddress;
-	for (NSInteger y = 0; y < surface.height && white; y++) {
-		const uint32_t *row = (const uint32_t *)(base + y * surface.bytesPerRow);
+	while ((entry = fts_read(tree)) != NULL) {
+		size_t length = entry->fts_namelen;
 
-		for (NSInteger x = 0; x < surface.width && white; x++) {
-			white = row[x] == 0xffffffffu;
+		if ((entry->fts_info == FTS_F || entry->fts_info == FTS_NSOK) && length > 4 &&
+		    strncmp(entry->fts_name, "SNAPSHOT_", 9) == 0 && strcmp(entry->fts_name + length - 4, ".atx") == 0 &&
+		    pbimage_mark_plain(entry->fts_path)) {
+			marked++;
 		}
 	}
-	(void)[surface unlockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
-	return white;
-}
-
-/* the configuration's saved lock snapshot: it lies beside the "contents" directory */
-static NSURL *
-pbimage_lock_snapshot(id path)
-{
-	SEL selector = sel_registerName("contentsURL");
-	NSURL *contents;
-
-	if (![path respondsToSelector:selector]) {
-		return nil;
-	}
-	contents = [path valueForKey:@"contentsURL"];
-	for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:contents.URLByDeletingLastPathComponent
-	    includingPropertiesForKeys:nil options:0 error:NULL]) {
-		if ([file.lastPathComponent hasPrefix:@"SNAPSHOT_SWITCHER_FULLQUALITY-"] && [file.pathExtension isEqualToString:@"atx"]) {
-			return file;
-		}
-	}
-	return nil;
-}
-
-/* a new surface of the size given, with the file's picture drawn into it */
-static IOSurface *
-pbimage_surface_of(NSURL *file, NSInteger width, NSInteger height)
-{
-	CGImageSourceRef source;
-	CGImageRef image;
-	CGColorSpaceRef space;
-	CGContextRef context = NULL;
-	CFPropertyListRef profile;
-	IOSurface *surface;
-
-	/* a file saved before the third fix would be drawn magenta */
-	pbimage_mark_plain(file.fileSystemRepresentation);
-	source = CGImageSourceCreateWithURL((__bridge CFURLRef)file, NULL);
-	image = source != NULL ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
-	if (source != NULL) {
-		CFRelease(source);
-	}
-	if (image == NULL) {
-		return nil;
-	}
-	space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-	surface = [[IOSurface alloc] initWithProperties:@{
-		IOSurfacePropertyKeyWidth : @(width),
-		IOSurfacePropertyKeyHeight : @(height),
-		IOSurfacePropertyKeyBytesPerElement : @4,
-		IOSurfacePropertyKeyPixelFormat : @((uint32_t)'BGRA'),
-	}];
-	if (surface != nil && [surface lockWithOptions:0 seed:NULL] == 0) {
-		context = CGBitmapContextCreate(surface.baseAddress, (size_t)width, (size_t)height, 8, (size_t)surface.bytesPerRow,
-		    space, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-		if (context != NULL) {
-			CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
-			CGContextRelease(context);
-		}
-		(void)[surface unlockWithOptions:0 seed:NULL];
-	}
-	if (context != NULL && (profile = CGColorSpaceCopyPropertyList(space)) != NULL) {
-		IOSurfaceSetValue((__bridge IOSurfaceRef)surface, CFSTR("IOSurfaceColorSpace"), profile);
-		CFRelease(profile);
-	}
-	CGColorSpaceRelease(space);
-	CGImageRelease(image);
-	return context != NULL ? surface : nil;
-}
-
-/* self and the result are untyped, so an init's ownership passes through as it is */
-typedef void *(*pbimage_snapshot_init)(void *, SEL, void *, id, id, NSInteger, NSInteger);
-
-static pbimage_snapshot_init snapshot_original;
-
-/* -[PRSPosterSnapshot initWithIOSurface:...]: variant 0 is the lock screen (the fourth fix above) */
-static void *
-pbimage_snapshot(void *self, SEL _cmd, void *given, id switcher, id home, NSInteger variant, NSInteger type)
-{
-	static _Atomic int said;
-	IOSurface *surface = (__bridge IOSurface *)given, *saved = nil;
-
-	if (variant == 0 && switcher != nil && surface != nil && pbimage_all_white(surface)) {
-		NSURL *file = pbimage_lock_snapshot(switcher);
-
-		if (file != nil) {
-			saved = pbimage_surface_of(file, surface.width, surface.height);
-		}
-		if (saved != nil && atomic_fetch_add(&said, 1) == 0) {
-			NSLog(@"redwood: a white lock-screen picture was replaced by the saved lock snapshot");
-		}
-	}
-	return snapshot_original(self, _cmd, saved != nil ? (__bridge void *)saved : given, switcher, home, variant, type);
+	(void)fts_close(tree);
+	return marked;
 }
 
 static void
-pbimage_hook_lock_card(void)
+pbimage_mark_all_saved(void)
 {
-	SEL selector = sel_registerName("initWithIOSurface:switcherConfigurationPath:homeScreenConfigurationPath:variant:configurationType:");
-	Class class;
-	Method method;
+	NSString *store = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore"];
+	unsigned marked = pbimage_mark_saved(store) + pbimage_mark_saved(NSTemporaryDirectory());
 
-	(void)dlopen(SERVICES, RTLD_LAZY);
-	class = objc_getClass("PRSPosterSnapshot");
-	method = class != Nil ? pbimage_own_method(class, selector) : NULL;
-	if (method == NULL || method_getNumberOfArguments(method) != 7 || method_getTypeEncoding(method)[0] != '@') {
-		NSLog(@"redwood: PRSPosterSnapshot is not as expected here, its pictures are left alone");
-		return;
+	if (marked != 0) {
+		NSLog(@"redwood: snapshots saved earlier and now marked as holding plain ASTC blocks: %u", marked);
 	}
-	snapshot_original = (pbimage_snapshot_init)method_setImplementation(method, (IMP)pbimage_snapshot);
 }
 
 __attribute__((constructor))
@@ -410,5 +313,5 @@ pbimage_start(void)
 		NSLog(@"redwood: no _imageForView: in PosterBoard.framework, nothing changed");
 	}
 	pbimage_hook_save();
-	pbimage_hook_lock_card();
+	pbimage_mark_all_saved();
 }
