@@ -24,6 +24,10 @@
 		<string>-o</string>
 		<string>AuthorizedKeysFile=/var/root/.ssh/authorized_keys</string>
 	</array>
+	<!-- without a type launchd starts the job at background priority, and at startup it waits 30 to 55 s for
+	     its turn (2026-12-10): SSH right after a restart -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
