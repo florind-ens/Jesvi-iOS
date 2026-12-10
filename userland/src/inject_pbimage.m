@@ -1,5 +1,5 @@
 /*
- * libredwood-pbimage.dylib: three fixes for the pictures PosterBoard makes (x1slte, 2026-12-08, -10).
+ * libredwood-pbimage.dylib: four fixes for the pictures PosterBoard makes (x1slte, 2026-12-08, -10).
  *
  * 1. Its picture of a view, drawn without Metal.
  *
@@ -38,8 +38,19 @@
  * ImageIO's own reader goes by the mark and draws magenta. So the saved file is marked as plain, before the
  * rename, and only if its block data has exactly the size of a plain 4x4 picture.
  *
+ * 4. Its picture for the lock card in Settings, when that comes out white.
+ *
+ * Settings > Wallpaper showed the current lock screen as a blank white card. For it PosterBoard answers with
+ * its SNAPSHOT_EDITING_CONFIRMATION picture, drawn when asked, and here that is white from edge to edge (why
+ * is not known; the home card is made another way and is right). So a reply for the lock screen whose picture
+ * is nothing but white gets the configuration's saved lock snapshot instead, drawn at the same size: the
+ * wallpaper, without the clock. Any other picture is passed on as it is.
+ *
  * Loaded through kern.exec_inject (the inject list in userland/build.sh: "/redwood/lib/libredwood-pbimage.dylib PosterBoard").
  */
+#import <IOSurface/IOSurfaceObjC.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -54,6 +65,7 @@
 
 #define FRAMEWORK "/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard"
 #define PAPERBOARDUI "/System/Library/PrivateFrameworks/PaperBoardUI.framework/PaperBoardUI"
+#define SERVICES "/System/Library/PrivateFrameworks/PosterBoardServices.framework/PosterBoardServices"
 
 /* what this file uses of PBUIImageEncoder */
 @protocol RedwoodImageEncoder
@@ -241,6 +253,136 @@ pbimage_hook_save(void)
 	save_original = (pbimage_save)method_setImplementation(method, (IMP)pbimage_save_image);
 }
 
+/* is the reply's picture nothing but white? */
+static BOOL
+pbimage_all_white(IOSurface *surface)
+{
+	const uint8_t *base;
+	BOOL white = YES;
+
+	if (surface.pixelFormat != 'BGRA' || [surface lockWithOptions:kIOSurfaceLockReadOnly seed:NULL] != 0) {
+		return NO;
+	}
+	base = surface.baseAddress;
+	for (NSInteger y = 0; y < surface.height && white; y++) {
+		const uint32_t *row = (const uint32_t *)(base + y * surface.bytesPerRow);
+
+		for (NSInteger x = 0; x < surface.width && white; x++) {
+			white = row[x] == 0xffffffffu;
+		}
+	}
+	(void)[surface unlockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
+	return white;
+}
+
+/* the configuration's saved lock snapshot: it lies beside the "contents" directory */
+static NSURL *
+pbimage_lock_snapshot(id path)
+{
+	SEL selector = sel_registerName("contentsURL");
+	NSURL *contents;
+
+	if (![path respondsToSelector:selector]) {
+		return nil;
+	}
+	contents = [path valueForKey:@"contentsURL"];
+	for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:contents.URLByDeletingLastPathComponent
+	    includingPropertiesForKeys:nil options:0 error:NULL]) {
+		if ([file.lastPathComponent hasPrefix:@"SNAPSHOT_SWITCHER_FULLQUALITY-"] && [file.pathExtension isEqualToString:@"atx"]) {
+			return file;
+		}
+	}
+	return nil;
+}
+
+/* a new surface of the size given, with the file's picture drawn into it */
+static IOSurface *
+pbimage_surface_of(NSURL *file, NSInteger width, NSInteger height)
+{
+	CGImageSourceRef source;
+	CGImageRef image;
+	CGColorSpaceRef space;
+	CGContextRef context = NULL;
+	CFPropertyListRef profile;
+	IOSurface *surface;
+
+	/* a file saved before the third fix would be drawn magenta */
+	pbimage_mark_plain(file.fileSystemRepresentation);
+	source = CGImageSourceCreateWithURL((__bridge CFURLRef)file, NULL);
+	image = source != NULL ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
+	if (source != NULL) {
+		CFRelease(source);
+	}
+	if (image == NULL) {
+		return nil;
+	}
+	space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	surface = [[IOSurface alloc] initWithProperties:@{
+		IOSurfacePropertyKeyWidth : @(width),
+		IOSurfacePropertyKeyHeight : @(height),
+		IOSurfacePropertyKeyBytesPerElement : @4,
+		IOSurfacePropertyKeyPixelFormat : @((uint32_t)'BGRA'),
+	}];
+	if (surface != nil && [surface lockWithOptions:0 seed:NULL] == 0) {
+		context = CGBitmapContextCreate(surface.baseAddress, (size_t)width, (size_t)height, 8, (size_t)surface.bytesPerRow,
+		    space, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+		if (context != NULL) {
+			CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+			CGContextRelease(context);
+		}
+		(void)[surface unlockWithOptions:0 seed:NULL];
+	}
+	if (context != NULL && (profile = CGColorSpaceCopyPropertyList(space)) != NULL) {
+		IOSurfaceSetValue((__bridge IOSurfaceRef)surface, CFSTR("IOSurfaceColorSpace"), profile);
+		CFRelease(profile);
+	}
+	CGColorSpaceRelease(space);
+	CGImageRelease(image);
+	return context != NULL ? surface : nil;
+}
+
+/* self and the result are untyped, so an init's ownership passes through as it is */
+typedef void *(*pbimage_snapshot_init)(void *, SEL, void *, id, id, NSInteger, NSInteger);
+
+static pbimage_snapshot_init snapshot_original;
+
+/* -[PRSPosterSnapshot initWithIOSurface:...]: variant 0 is the lock screen (the fourth fix above) */
+static void *
+pbimage_snapshot(void *self, SEL _cmd, void *given, id switcher, id home, NSInteger variant, NSInteger type)
+{
+	static _Atomic int said;
+	IOSurface *surface = (__bridge IOSurface *)given, *saved = nil;
+
+	if (variant == 0 && switcher != nil && surface != nil && pbimage_all_white(surface)) {
+		NSURL *file = pbimage_lock_snapshot(switcher);
+
+		if (file != nil) {
+			saved = pbimage_surface_of(file, surface.width, surface.height);
+		}
+		if (saved != nil && atomic_fetch_add(&said, 1) == 0) {
+			NSLog(@"redwood: a white lock-screen picture was replaced by the saved lock snapshot");
+		}
+	}
+	return snapshot_original(self, _cmd, saved != nil ? (__bridge void *)saved : given, switcher, home, variant, type);
+}
+
+static void
+pbimage_hook_lock_card(void)
+{
+	SEL selector = sel_registerName("initWithIOSurface:switcherConfigurationPath:homeScreenConfigurationPath:variant:configurationType:");
+	Class class;
+	Method method;
+
+	(void)dlopen(SERVICES, RTLD_LAZY);
+	class = objc_getClass("PRSPosterSnapshot");
+	method = class != Nil ? pbimage_own_method(class, selector) : NULL;
+	if (method == NULL || method_getNumberOfArguments(method) != 7 || method_getTypeEncoding(method)[0] != '@') {
+		NSLog(@"redwood: PRSPosterSnapshot is not as expected here, its pictures are left alone");
+		return;
+	}
+	snapshot_original = (pbimage_snapshot_init)method_setImplementation(method, (IMP)pbimage_snapshot);
+}
+
 __attribute__((constructor))
 static void
 pbimage_start(void)
@@ -268,4 +410,5 @@ pbimage_start(void)
 		NSLog(@"redwood: no _imageForView: in PosterBoard.framework, nothing changed");
 	}
 	pbimage_hook_save();
+	pbimage_hook_lock_card();
 }

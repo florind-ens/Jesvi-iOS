@@ -414,8 +414,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood-duet.dylib -o obj/libredwood-duet.dylib src/inject_duet.c
 		# AegirPoster (the Astronomy wallpaper): extended-range layer formats asked for as ordinary BGRA
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood-xr10.dylib -lobjc -o obj/libredwood-xr10.dylib src/inject_xr10.c
-		# PosterBoard: its home-screen preview picture drawn by CoreGraphics while the process has no Metal device
-		$DYN -fobjc-arc -dynamiclib -install_name /redwood/lib/libredwood-pbimage.dylib -framework UIKit -framework QuartzCore -framework Metal -framework Foundation -framework CoreGraphics -o obj/libredwood-pbimage.dylib src/inject_pbimage.m
+		# PosterBoard: its pictures (home preview without Metal, snapshot files, the white lock card in Settings)
+		$DYN -fobjc-arc -dynamiclib -install_name /redwood/lib/libredwood-pbimage.dylib -framework UIKit -framework QuartzCore -framework Metal -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOSurface -o obj/libredwood-pbimage.dylib src/inject_pbimage.m
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood-finder.dylib \
 			-F "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework CoreFoundation -framework MobileActivation \
 			-o obj/libredwood-finder.dylib src/inject_finder.c
