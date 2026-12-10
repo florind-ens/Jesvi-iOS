@@ -480,12 +480,62 @@ cmd_loop() {
 cmd_uroot() {
 	# the iOS root image into /data/darwin/system.img through the loader (Log access): the loader takes userdata writes
 	# only inside system.img's extent (USERDATA_WIN_OFF/LEN, built in by payload), and reads every chunk back.
-	local f=${1:-userland/system.apfs} chunk=$((64 << 20)) size off i n out
+	#
+	# Only what changed (2026-12-08; after v2's write-apfs-fast.sh, jesvi-eulah feat/ios27-v2 0d46b0b0): the Mac keeps
+	# a record of the 1 MiB blocks the phone holds (UROOT_RECORD), and tools/apfs/uroot-diff.py hashes the image on all
+	# cores against it, so only changed blocks are sent. A run's blocks are marked unknown before it is staged and
+	# recorded only after the phone has read the run back. No record yet, or FULL=1: the whole image is sent and the
+	# record starts. Before writing, UROOT_CHECK (8) random blocks that the record says are on the phone are read back
+	# from it (oem read + get_staged) and compared: a record that does not match the phone stops the run (FULL=1
+	# then). The record is right only while every write of the system volume goes through here: the phone mounts it
+	# read-only. UROOT_SLOW=1: the old loop (every 64 MiB chunk), and the record is dropped.
+	local f=${1:-userland/system.apfs} chunk=$((64 << 20)) size off i n out rec tmp t0 nr mb k len a z idx sum sent
 	# shellcheck disable=SC1091
 	. common/devices/x1slte.conf
 	root_window
 	size=$(wc -c < "$f")
 	[ "$size" -le "$ROOT_LEN" ] || die "$f ($size B) is larger than the root window ($ROOT_LEN B)"
+	rec=${UROOT_RECORD:-$HOME/.cache/x1slte/uroot-$ROOT_PART-$(printf '%x' "$ROOT_OFF").blocks}
+	mkdir -p "$(dirname "$rec")"
+	if [ "${UROOT_SLOW:-0}" != 1 ]; then
+		[ "${FULL:-0}" = 1 ] && : > "$rec"
+		tmp=out/.uroot; rm -rf "$tmp"; mkdir -p "$tmp"; t0=$(date +%s)
+		python3 -I tools/apfs/uroot-diff.py "$f" "$rec" "$tmp" "${UROOT_CHECK:-8}" > "$tmp/runs" || die "uroot: could not hash $f"
+		nr=$(grep -c . "$tmp/runs" || true); mb=$(awk '{s += $2} END {print int(s / 1048576)}' "$tmp/runs")
+		echo "uroot: $nr runs, $mb MiB to send ($(( $(date +%s) - t0 )) s to find them)"
+		[ "${UROOT_DRY:-0}" = 1 ] && { echo "uroot: UROOT_DRY=1, nothing sent ($tmp/runs, $tmp/check)"; return 0; }
+		fb_wait
+		if [ -s "$tmp/check" ]; then
+			while read -r idx sum <&3; do
+				"$FASTBOOT" oem read "$ROOT_PART" "$(printf '%x' $((ROOT_OFF + idx * 1048576)))" 100000 > /dev/null 2>&1 < /dev/null &&
+				    "$FASTBOOT" get_staged "$tmp/check.bin" > /dev/null 2>&1 < /dev/null ||
+				    die "uroot: could not read block $idx back from the phone"
+				[ "$(shasum "$tmp/check.bin" | cut -c1-40)" = "$sum" ] ||
+				    die "uroot: the phone's block $idx ($ROOT_PART+$(printf '%x' $((ROOT_OFF + idx * 1048576)))) is not what the record says (written some other way?): FULL=1 ./x1slte.sh uroot sends everything"
+			done 3< "$tmp/check"
+			echo "uroot: $(grep -c . "$tmp/check") blocks the record skips, read back from the phone: as recorded"
+		fi
+		k=0; sent=0
+		while read -r off len a z <&3; do
+			k=$((k + 1))
+			dd if="$f" of="$tmp/run" bs=1048576 skip="$a" count=$((z - a + 1)) 2>/dev/null
+			[ "$(wc -c < "$tmp/run")" -eq "$len" ] || die "uroot: run at $off: read $(wc -c < "$tmp/run") of $len bytes"
+			awk -v a="$a" -v z="$z" 'BEGIN {for (i = a; i <= z; i++) print i, "-"}' >> "$rec"
+			"$FASTBOOT" stage "$tmp/run" > /dev/null 2>&1 < /dev/null || die "stage failed at run $k ($off)"
+			out=$("$FASTBOOT" oem write "$ROOT_PART" "$(printf '%x' $((ROOT_OFF + off)))" 2>&1 < /dev/null || true)
+			echo "$out" | grep -q "written and read back" || { echo; die "run $k of $nr ($ROOT_PART+$(printf '%x' $((ROOT_OFF + off)))): $out"; }
+			awk -v a="$a" -v z="$z" '$1 >= a && $1 <= z' "$tmp/now.blocks" >> "$rec"
+			sent=$((sent + len))
+			printf '\ruroot: %d/%d runs written and read back (%d of %d MiB), %d s' "$k" "$nr" $((sent >> 20)) "$mb" $(( $(date +%s) - t0 ))
+		done 3< "$tmp/runs"
+		[ "$nr" -gt 0 ] && echo
+		# keep the record small: the last line for each block wins
+		awk '{v[$1] = $2} END {for (b in v) print b, v[b]}' "$rec" | sort -n > "$rec.t" && mv "$rec.t" "$rec"
+		rm -rf "$tmp"
+		echo "uroot: $f ($((size >> 20)) MiB) is in $ROOT_PART+$(printf '%x' "$ROOT_OFF"): $nr runs, $mb MiB sent, $(( $(date +%s) - t0 )) s"
+		return 0
+	fi
+	rm -f "$rec"    # (this loop keeps no record: the next uroot sends everything)
 	fb_wait
 	n=$(( (size + chunk - 1) / chunk ))
 	for ((i = 0; i < n; i++)); do
