@@ -2,10 +2,11 @@
  * mali_test: the GPU through the interface programs have (iokit/Kernel/RedwoodMali.cpp, Linux's
  * panfrost), as Mesa will use it through tools/mesa/redwood-drm: parameters, a buffer made and
  * mapped, a job submitted with a syncobj to signal, the wait, and what the GPU wrote. Then many
- * jobs in a row, for how long one takes from submission to done.
+ * jobs one at a time for latency, 64 back-to-back for queue throughput, and linked jobs for
+ * correctness and latency with one submission per chain.
  *
- *   mali_test            the checks, then 1000 jobs
- *   mali_test N          ... N jobs
+ *   mali_test            the checks, 1000 individual jobs, a burst, then 1000 four-job chains
+ *   mali_test N          ... N individual jobs, a burst, then N four-job chains
  *
  * The jobs are WRITE_VALUE jobs (Mesa's src/panfrost/genxml/v9.xml): a 32-byte job header, then
  * the address to write, the kind of write and the value. No shader is involved.
@@ -37,6 +38,8 @@ struct syncobj_wait {
 struct wait_bo { uint32_t handle, pad; int64_t timeout_ns; };
 struct counts { uint64_t jobs, faults, resets, last; };
 
+enum { JOB_STRIDE = 128 };
+
 static io_connect_t gpu;
 
 static int
@@ -67,17 +70,119 @@ microseconds(uint64_t ticks)
 	return (double)ticks * tb.numer / tb.denom / 1000.0;
 }
 
-/* one WRITE_VALUE job at `cpu` (GPU address `gpu_va`) that writes `value` (64 bits) to `target` */
+/* one WRITE_VALUE job at `cpu` that writes `value` (64 bits) to GPU address `target` */
 static void
-write_value_job(uint8_t *cpu, uint64_t target, uint64_t value)
+write_value_job(uint8_t *cpu, uint64_t target, uint64_t value, uint32_t index, uint64_t next)
 {
 	uint32_t *w = (uint32_t *)cpu;
 
 	memset(cpu, 0, 64);
-	w[4] = (2U << 1) | (1U << 16);          /* type WRITE_VALUE, index 1 */
+	w[4] = (2U << 1) | (index << 16);      /* type WRITE_VALUE, job index */
+	memcpy(cpu + 24, &next, sizeof(next));
 	memcpy(cpu + 32, &target, 8);
 	w[10] = 7;                              /* IMMEDIATE 64 */
 	memcpy(cpu + 48, &value, 8);
+}
+
+static int
+test_burst(uint8_t *cpu, uint64_t va, uint32_t handle)
+{
+	enum { BURST_JOBS = 64, RESULTS_OFFSET = 0x8000 };
+	const uint64_t value_base = 0xb0000000ULL;
+	volatile uint64_t *results = (volatile uint64_t *)(cpu + RESULTS_OFFSET);
+	struct submit s = { .bo_handles = (uint64_t)(uintptr_t)&handle, .bo_handle_count = 1 };
+	struct wait_bo wb = { .handle = handle, .timeout_ns = INT64_MAX };
+	unsigned submitted = 0, correct = 0;
+	int kr;
+
+	for (unsigned i = 0; i < BURST_JOBS; i++) {
+		results[i] = 0;
+		write_value_job(cpu + JOB_STRIDE * i, va + RESULTS_OFFSET + i * sizeof(*results), value_base + i, 1, 0);
+	}
+	uint64_t start = mach_absolute_time();
+	for (; submitted < BURST_JOBS; submitted++) {
+		s.jc = va + JOB_STRIDE * submitted;
+		kr = call(0x40, &s, sizeof(s));
+		if (kr != 0) {
+			printf("mali_test: burst: SUBMIT %u failed: %#x\n", submitted + 1, kr);
+			break;
+		}
+	}
+	uint64_t submit_done = mach_absolute_time();
+	if (submitted == 0) {
+		return 1;
+	}
+	/* WAIT_BO uses the last accepted fence. The queue completes in submission order. */
+	kr = call(0x41, &wb, sizeof(wb));
+	uint64_t done = mach_absolute_time();
+	if (kr != 0) {
+		printf("mali_test: burst: WAIT_BO failed for %u submitted jobs: %#x\n", submitted, kr);
+		return 1;
+	}
+	for (unsigned i = 0; i < submitted; i++) {
+		correct += results[i] == value_base + i;
+	}
+	printf("mali_test: burst: %u/%u writes correct (%u submitted), %.1f us to submit, %.1f us total\n",
+	    correct, BURST_JOBS, submitted, microseconds(submit_done - start), microseconds(done - start));
+	return correct != BURST_JOBS;
+}
+
+static int
+test_chains(uint8_t *cpu, uint64_t va, uint32_t handle, unsigned runs)
+{
+	enum { CHAIN_JOBS = 4, CHAIN_OFFSET = 0x4000, RESULTS_OFFSET = 0x9000 };
+	uint8_t *chain = cpu + CHAIN_OFFSET;
+	uint64_t chain_va = va + CHAIN_OFFSET;
+	volatile uint64_t *results = (volatile uint64_t *)(cpu + RESULTS_OFFSET);
+	struct submit s = { .jc = chain_va, .bo_handles = (uint64_t)(uintptr_t)&handle, .bo_handle_count = 1 };
+	struct wait_bo wb = { .handle = handle, .timeout_ns = INT64_MAX };
+	uint64_t best = UINT64_MAX, total = 0;
+	unsigned good = 0;
+
+	for (; good < runs; good++) {
+		uint64_t value_base = 0xc000000000000000ULL | ((uint64_t)good << 8);
+		for (unsigned j = 0; j < CHAIN_JOBS; j++) {
+			uint64_t next = j + 1 < CHAIN_JOBS ? chain_va + JOB_STRIDE * (j + 1) : 0;
+			results[j] = 0;
+			write_value_job(chain + JOB_STRIDE * j, va + RESULTS_OFFSET + j * sizeof(*results),
+			    value_base + j, j + 1, next);
+		}
+
+		uint64_t start = mach_absolute_time();
+		int kr = call(0x40, &s, sizeof(s));
+		if (kr != 0) {
+			printf("mali_test: chain %u: SUBMIT failed: %#x\n", good + 1, kr);
+			break;
+		}
+		kr = call(0x41, &wb, sizeof(wb));
+		uint64_t elapsed = mach_absolute_time() - start;
+		if (kr != 0) {
+			printf("mali_test: chain %u: WAIT_BO failed: %#x\n", good + 1, kr);
+			break;
+		}
+
+		unsigned j;
+		for (j = 0; j < CHAIN_JOBS; j++) {
+			uint64_t got = results[j];
+			if (got != value_base + j) {
+				printf("mali_test: chain %u, write %u: got %#llx, expected %#llx\n",
+				    good + 1, j + 1, got, value_base + j);
+				break;
+			}
+		}
+		if (j != CHAIN_JOBS) {
+			break;
+		}
+		total += elapsed;
+		if (elapsed < best) {
+			best = elapsed;
+		}
+	}
+
+	double mean = good ? microseconds(total) / good : 0.0;
+	printf("mali_test: chains: %u/%u four-job chains correct, %.1f us best, %.1f us mean (%.1f us per write)\n",
+	    good, runs, good ? microseconds(best) : 0.0, mean, mean / CHAIN_JOBS);
+	return good != runs;
 }
 
 int
@@ -131,7 +236,7 @@ main(int argc, char **argv)
 	syncobj = sync.handle;
 
 	/* 1: one job, a syncobj to signal, the wait */
-	write_value_job(cpu, va + 0x8000, 0x0123456789abcdefULL);
+	write_value_job(cpu, va + 0x8000, 0x0123456789abcdefULL, 1, 0);
 	memset(cpu + 0x8000, 0, 8);
 	memset(&s, 0, sizeof(s));
 	s.jc = va;
@@ -159,7 +264,7 @@ main(int argc, char **argv)
 		uint64_t want = 0x5a5a000000000000ULL | i;
 		struct wait_bo wb = { .handle = handle, .timeout_ns = INT64_MAX };
 
-		write_value_job(cpu, va + 0x8000, want);
+		write_value_job(cpu, va + 0x8000, want, 1, 0);
 		t0 = mach_absolute_time();
 		kr = call(0x40, &s, sizeof(s));
 		t1 = mach_absolute_time();
@@ -175,10 +280,16 @@ main(int argc, char **argv)
 			}
 		}
 	}
+	printf("mali_test: %u individual jobs: %.1f us to submit, %.1f us total per job\n",
+	    runs, runs ? microseconds(t_submit) / runs : 0, runs ? microseconds(t_submit + t_wait) / runs : 0);
+	bad += test_burst(cpu, va, handle);
+	if (runs != 0) {
+		bad += test_chains(cpu, va, handle, runs);
+	}
 	memset(&c, 0, sizeof(c));
-	call(0x7d, &c, sizeof(c));
-	printf("mali_test: %u jobs: %.1f us to submit, %.1f us to done, each; the kernel counts %llu jobs, %llu faults, %llu resets\n",
-	    runs, runs ? microseconds(t_submit) / runs : 0, runs ? microseconds(t_wait) / runs : 0, c.jobs, c.faults, c.resets);
+	if (call(0x7d, &c, sizeof(c)) == 0) {
+		printf("mali_test: the kernel counts %llu jobs, %llu faults, %llu resets\n", c.jobs, c.faults, c.resets);
+	}
 	printf("mali_test: %s (%d bad)\n", bad == 0 ? "PASS" : "FAIL", bad);
 	IOConnectUnmapMemory64(gpu, handle, mach_task_self(), map);
 	IOServiceClose(gpu);

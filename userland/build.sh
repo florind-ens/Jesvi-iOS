@@ -219,6 +219,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# ordinary dynamically linked programs of our own, built against the iOS SDK
 		$DYN -o obj/hello_dyn src/hello_dyn.c
 		$DYN -framework CoreFoundation -o obj/svc_test src/svc_test.c
+		$DYN -framework IOKit -o obj/mali_test src/mali_test.c
 		$DYN -Wno-four-char-constants -framework CoreFoundation -framework IOSurface -o obj/surf_test src/surf_test.c
 		# an IOSurface of ours imported as a texture of the GPU, written through one view
 		# and read through the other (src/drawable_test.c): the check that tells a texture
@@ -509,7 +510,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	fi
 	# (drawable_test is built in the same block as surf_test, so it is copied with it)
 	# (a prebuilt/ from before a program has none: copy what is there)
-	for p in hello_dyn svc_test surf_test drawable_test rwtouch mg_test; do
+	for p in hello_dyn svc_test surf_test drawable_test rwtouch mg_test mali_test; do
 		if [ -f obj/$p ]; then cp obj/$p root/bin/; fi
 	done
 	[ -f obj/cpu_test ] && cp obj/cpu_test root/bin/        # (a prebuilt/ from before this program has none)
