@@ -1638,6 +1638,35 @@ mps_unsupported_returns_nil(void)
 
 #include "software_passcode_lock.h"
 
+/*
+ * SpringBoard's idle timer was started again every second, so it never dimmed the screen nor locked it. There is no
+ * CommCenter here: -[SBTelephonyManager isInEmergencyCallbackMode] asks it while the answer is unknown (-1 in the
+ * variable), fails, and has _handleTelephonyDaemonRestart run a second later; that ends in -updateSpringBoard, which
+ * resets the idle timer, whose settings ask isInEmergencyCallbackMode again. The answer alone is given here: yes only
+ * once something has set it (_setIsInEmergencyCallbackMode:), unknown is no.
+ */
+static ptrdiff_t emergency_callback_at;
+
+static BOOL
+in_emergency_callback_mode(id self, __unused SEL selector)
+{
+	return *(const int *)((const char *)self + emergency_callback_at) == 1;
+}
+
+static void
+telephony_idle_fix(void)
+{
+	Class cls = objc_getClass("SBTelephonyManager");
+	Ivar known = cls ? class_getInstanceVariable(cls, "_inEmergencyCallbackMode") : NULL;
+
+	if (known == NULL) {
+		say("redwood: SBTelephonyManager's _inEmergencyCallbackMode not found; its idle timer resets stay\n");
+		return;
+	}
+	emergency_callback_at = ivar_getOffset(known);
+	(void)replace_method("SBTelephonyManager", "isInEmergencyCallbackMode", 0x1c4a2c610UL, (IMP)in_emergency_callback_mode);
+}
+
 __attribute__((constructor))
 static void
 redwood_springboard_init(void)
@@ -1716,6 +1745,7 @@ redwood_springboard_init(void)
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
 	    0x1f1c91480UL, (IMP)snapshot_output_format);
 	plain_vibrancy();
+	telephony_idle_fix();
 	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
 	    (IMP)lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",

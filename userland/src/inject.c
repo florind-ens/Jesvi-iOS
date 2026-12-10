@@ -794,8 +794,7 @@ attention_fixes(const char *arguments)
 
 /*
  * Apps that keep the screen awake (UIApplication idleTimerDisabled: a video, a game, navigation). The idle timer
- * further down stands in for SpringBoard's, which never fires here (it is reset about once a second, source not
- * found), so it must also know when SpringBoard wants no timeout at all. SpringBoard says so here: its idle timer
+ * further down acts where SpringBoard's own has not, so it must also know when SpringBoard wants no timeout at all. SpringBoard says so here: its idle timer
  * is the AttentionAwareness client "com.apple.springboard.GlobalBacklightIdleTimer", and when its idle policy comes
  * out Disabled (the scene in front set idleTimerDisabled, or the lock screen's own reasons) it SUSPENDs that client
  * and the server here drops it ("AW SHARED MEM: closing index 2 for client with pid 10"); when the policy comes
@@ -1672,17 +1671,21 @@ input_thread(__unused void *arg)
 }
 
 /*
- * The idle timer (B, 2026-11-07). SpringBoard's own never fires on this phone: it is an AttentionAwareness client and
- * the attention server hands it a lost-attention event with no tag ("attention client lost event tag is not a
- * number"), so neither the lock screen nor Auto-Lock ever turned the display off. Here, with the display on and no
- * touch or button for
- *   idle_lock_s (default 10) seconds on the lock screen (com.apple.springboard.lockstate), or
- *   Auto-Lock's time (Settings: maxInactivity in EffectiveUserSettings; "Never" leaves it on) when unlocked,
+ * The idle timer (B, 2026-11-07), a safety net since 2026-12-10. SpringBoard's own did not fire on this phone: first
+ * its AttentionAwareness client was refused (my_value_for_entitlement() above), then something reset it every second
+ * (telephony_idle_fix() in inject_sb.c). It works now, and dims the display before it locks. This one only acts where
+ * that fails: it must come later, as a lock press after SpringBoard's own would wake the display again. With the
+ * display on and no touch or button for
+ *   idle_lock_s (default 30) seconds after a wake nobody touched (SpringBoard's own: about 20), or
+ *   Auto-Lock's time (Settings: maxInactivity in EffectiveUserSettings; "Never" leaves it on) and IDLE_GRACE_S when
+ *   touched since,
  * the lock button is pressed, as the user would. Unlocked, not while the speakers have had sound in the last 5 s
  * (kern.redwood.snd_quiet_ms), so a video or music keeps the screen on.
  * Boot-arg idle_lock=0 off, 1 only an untouched wake (lock_s), 2 also
  * Auto-Lock when in use (default, user request 2026-11-20). /var/jb/etc/redwood-idle.conf "mode=N" overrides it at every wake.
  */
+#define IDLE_GRACE_S 10                         /* after Auto-Lock's time, for SpringBoard's own timer to act first */
+
 static int
 auto_lock_seconds(void)
 {
@@ -1722,7 +1725,7 @@ auto_lock_seconds(void)
 static void *
 idle_thread(__unused void *argument)
 {
-	int lock_s = 10, auto_s = 60, mode = 2;     /* user 2026-11-20: sleep on lock screen and unlocked */
+	int lock_s = 30, auto_s = 60, mode = 2;     /* user 2026-11-20: sleep on lock screen and unlocked */
 	bool follow_sb = true;                      /* idle_aw=0: an app keeping the screen awake is not asked */
 	uint64_t woke_at = 0;
 	int aod_token = NOTIFY_TOKEN_INVALID;
@@ -1745,11 +1748,11 @@ idle_thread(__unused void *argument)
 		}
 	}
 	if (mode == 0) {
-		return NULL;                    /* idle_lock=0: iOS's own, broken, idle timer */
+		return NULL;                    /* idle_lock=0: iOS's own idle timer alone */
 	}
 	(void)notify_register_check(RW_AOD_SERVICE_STATUS, &aod_token);
 	say("redwood: idle timer (idle_lock=%d): %d s after a wake with no touch%s\n", mode, lock_s,
-	    mode >= 2 ? ", Auto-Lock's time once touched" : "");
+	    mode >= 2 ? ", after Auto-Lock's time once touched" : "");
 	for (;;) {
 		uint64_t now, idle_ns, locked = 0, input_at;
 		bool on;
@@ -1809,6 +1812,9 @@ idle_thread(__unused void *argument)
 		if (!locked && (limit <= 0 || limit > 24 * 3600)) {
 			continue;                       /* Auto-Lock: Never */
 		}
+		if (!locked) {
+			limit += IDLE_GRACE_S;
+		}
 		if (!locked && sysctlbyname("kern.redwood.snd_quiet_ms", &quiet, &len, NULL, 0) == 0 && quiet >= 0 &&
 		    quiet < 5000) {
 			last_input_at = now;            /* sound playing: as if touched */
@@ -1826,7 +1832,7 @@ idle_thread(__unused void *argument)
 			struct redwood_touch press = { .time = now, .type = REDWOOD_BUTTON_DOWN, .finger = REDWOOD_BUTTON_LOCK };
 
 			say("redwood: idle timer: %d s without a touch %s: the display off\n", limit, locked ? "since the wake" :
-			    "(Auto-Lock)");
+			    "(Auto-Lock), and SpringBoard has not locked");
 			send_button(idle_buttons, &press);
 			press.type = REDWOOD_BUTTON_UP;
 			send_button(idle_buttons, &press);
