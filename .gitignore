@@ -56,6 +56,8 @@ __pycache__/
 !/userland/src/
 !/userland/pvrtc/
 /userland/pvrtc/target/
+!/userland/fileshare/
+/userland/fileshare/target/
 !/userland/libmini/
 !/userland/var/
 !/userland/var-y2s/

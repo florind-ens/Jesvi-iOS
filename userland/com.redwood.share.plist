@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.redwood.share</string>
+	<!-- the file page: Files > On My iPhone > Shared from a browser on the same Wi-Fi, port 8088, behind a
+	     code (fileshare/src/main.rs). It starts as root and becomes mobile before it opens anything. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/redwood-share</string>
+	</array>
+	<!-- without a type launchd keeps the job at background priority, also during a transfer -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

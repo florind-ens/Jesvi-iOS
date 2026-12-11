@@ -240,6 +240,12 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-install_name /redwood/lib/libredwood-touchid-ui.dylib -o obj/libredwood-touchid-ui.dylib src/touchid_ui.m src/fp_ring.m
 		# iOS's Low Power Mode switch passed to the kernel's clock governor (src/lpmd.c)
 		$DYN -o obj/lpmd src/lpmd.c
+		# the file page for a browser on the same Wi-Fi (fileshare/, com.redwood.share)
+		SDKROOT=${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk CARGO_TARGET_AARCH64_APPLE_IOS_LINKER=xnu-clang \
+			IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-16.5} "${CARGO:-cargo}" build --locked --release \
+			--manifest-path fileshare/Cargo.toml --target aarch64-apple-ios --target-dir obj/fileshare
+		cp obj/fileshare/aarch64-apple-ios/release/redwood-share obj/redwood-share
+		{ ${LDID:-ldid} -Cadhoc -S obj/redwood-share 2>/dev/null || codesign -s - -f obj/redwood-share; }
 		$DYN -framework CoreFoundation -framework IOKit -o obj/softkeybag-init src/software_keybag_init.c
 		$DYN -framework Foundation -framework CoreMotion -o obj/redwood-motiond src/motion_wake.m
 		{ ${LDID:-ldid} -Cadhoc -S obj/redwood-motiond 2>/dev/null || codesign -s - -f obj/redwood-motiond; }
@@ -551,6 +557,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		else echo "build.sh: obj/$x.dylib missing: a fresh phone will have no $x switch in Settings" >&2; fi
 	done
 	[ -f obj/lpmd ] && cp obj/lpmd root/bin/
+	[ -f obj/redwood-share ] && cp obj/redwood-share root/bin/
 	[ -f obj/softkeybag-init ] && cp obj/softkeybag-init root/bin/
 	[ -f obj/redwood-motiond ] && cp obj/redwood-motiond root/bin/
 	[ -f obj/cow_test ] && cp obj/cow_test root/bin/
@@ -771,6 +778,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	# fairplayd among them).
 	cp com.redwood.demo.plist com.redwood.wifi.plist com.redwood.thermald.plist com.redwood.lpmd.plist com.redwood.logd.plist com.redwood.cellular.plist root/LaunchDaemons/
 	cp com.redwood.clockd.plist root/LaunchDaemons/
+	[ ! -x root/bin/redwood-share ] || cp com.redwood.share.plist root/LaunchDaemons/
 	[ ! -x root/bin/safari_favourites ] || cp com.redwood.safari-favourites.plist root/LaunchDaemons/
 	[ ! -x root/bin/redwood-defaults ] || cp com.redwood.defaults.plist root/LaunchDaemons/   # fresh-volume defaults
 	[ ! -x root/bin/trollstore_once ] || cp com.redwood.trollstore.plist root/LaunchDaemons/   # TrollStore, once

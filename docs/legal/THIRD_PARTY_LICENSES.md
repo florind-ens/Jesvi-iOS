@@ -34,6 +34,7 @@ This supersedes the summary in `NOTICE`, which stays as the short, canonical lis
 | ath11k (Wi-Fi driver) | `tools/mk-ath11k.sh` | Linux | BSD-3-Clause-Clear |
 | Mesa (GL=1 images) | `tools/mk-mesa.sh` | Mesa project | MIT and others |
 | `texture2ddecoder` 0.1.2 (PVRTC1 for OpenGL ES games) | `userland/pvrtc/Cargo.toml` | [UniversalGameExtraction/texture2ddecoder](https://crates.io/crates/texture2ddecoder/0.1.2), with the PVRTC decoder derived from Ishotihadus/mikunyan | MIT OR Apache-2.0 |
+| `httparse` 1.10.1, `libc` 0.2.191 (the file page, `redwood-share`) | `userland/fileshare/Cargo.toml` | [seanmonstar/httparse](https://crates.io/crates/httparse/1.10.1), [rust-lang/libc](https://crates.io/crates/libc/0.2.191) | MIT OR Apache-2.0 |
 | Procursus / Sileo packages | `tools/mk-jb.sh` | Procursus team | their own licenses |
 
 ## How to rebuild the inventory
