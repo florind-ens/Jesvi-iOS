@@ -2031,7 +2031,7 @@ worker_body(void *context)
 		/*
 		 * The rear main's black level is not the front's 64: its darkest values were 10-30 (2026-11-12, a raw frame),
 		 * and taking 64 off cut the shadows away channel by channel -- the colours went wrong. redwood-rear-black (the
-		 * tuning directory) says it; 16 until it is measured with the lens covered.
+		 * tuning directory) says it; 64 without it (measured with the lens covered on 2026-12-12, see below).
 		 */
 		{
 			struct redwood_camera_frame *fw = (void *)buffer;
@@ -2057,34 +2057,13 @@ worker_body(void *context)
 			for (int k = 0; k < 4; k++) {
 				isp.black.site[k] = black;
 			}
-			if (fw->sensor!=3 && fw->width == 2016 && fw->gain_unity > 0) {
-				/*
-				 * The S5K2LD's black level per site against the analog gain, measured on dark frames (2 lines of
-				 * exposure, cam.s20.dma.test 2 N, 2026-11-12): Gr sinks from 63.5 at 1x to 30.4 at 16x while R, B and
-				 * Gb stay near 64 -- the shadows went purple and the picture green when one level was taken off all.
-				 */
-				static const float gains[4] = { 1, 4, 8, 16 };
-				/*
-				 * Measured face-down in a dark room (2026-11-12, cam.s20.dma.test 2 g*100000+lines): the S5K2LD's black
-				 * depends on the gain AND on the exposure -- an exposure inside the frame (8000-20000 lines) sits far
-				 * lower than a very short one or one that stretches the frame (2 or 33000 lines). Sites Gr, R, B, Gb.
-				 * (16x inside the frame from a fingertip-covered run.)
-				 */
-				static const float inside[4][4] = { { 57.9f, 40.3f, 28.1f, 18.1f }, { 59.4f, 44.7f, 39.0f, 30.0f },
-					{ 56.0f, 39.0f, 30.4f, 25.0f }, { 59.2f, 44.1f, 36.8f, 30.0f } };
-				static const float outside[4][4] = { { 63.5f, 56.2f, 48.2f, 29.6f }, { 62.6f, 61.4f, 61.7f, 64.0f },
-					{ 65.2f, 64.1f, 65.0f, 69.7f }, { 64.0f, 62.9f, 62.5f, 63.5f } };
-				bool stretched = fw->frame_lines_min != 0 && fw->exposure_lines + fw->margin > fw->frame_lines_min;
-				const float (*level)[4] = fw->exposure_lines < 64 || stretched ? outside : inside;
-				float g = (float)fw->gain / fw->gain_unity;
-				int seg = g <= 4 ? 0 : g <= 8 ? 1 : 2;
-				float t = (g - gains[seg]) / (gains[seg + 1] - gains[seg]);
-
-				t = t < 0 ? 0 : t > 1 ? 1 : t;
-				for (int k = 0; k < 4; k++) {
-					isp.black.site[k] = (int)(level[k][seg] + t * (level[k][seg + 1] - level[k][seg]) + 0.5f);
-				}
-			}
+			/*
+			 * (Until 2026-12-12 the 2016-wide rear frames took per-gain, per-site tables measured on 2026-11-12 --
+			 * Gr 63.5 at 1x down to 18 at 16x -- instead of one level. Measured again on 2026-12-12 with the lens
+			 * covered (s20_capture_probe RAW, 1x-16x, 1000/11000/20000 lines, 2016x1512 and 4032x3024): a flat 64.0
+			 * on every site, gain, exposure, column and row band; the November drift went with the board voltages
+			 * of d077ff21. The tables left 34-46 counts of coloured lift in high-gain shadows, so 64 it is.)
+			 */
 		}
 		{
 			/*
@@ -2165,7 +2144,12 @@ worker_body(void *context)
 					}
 					band &= ~1;
 				}
-				if (dark_n == 0 && access(rw_path("redwood-rear-fixed-black", (char[160]){0}, 160), F_OK) != 0) {
+				/*
+				 * (2026-12-12: the 12 MP black is a flat 64 at 1x and 16x with no band at row 1914, lens covered; the
+				 * per-frame estimate below read low in dark scenes, so it only runs when redwood-rear-measure-black
+				 * exists in the tuning directory. Without it and without redwood-rear-dark: one level, 64.)
+				 */
+				if (dark_n == 0 && access(rw_path("redwood-rear-measure-black", (char[160]){0}, 160), F_OK) == 0) {
 					/*
 					 * No table: the black measured in this very frame. The S5K2LD's black in its 12 MP mode is not 64:
 					 * it sinks with gain (37-59 at 4-8x, measured 2026-11-12), so taking 64 off took the picture away --
