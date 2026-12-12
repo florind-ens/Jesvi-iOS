@@ -2861,6 +2861,8 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	BOOL _copied;              /* a COPY of _iosurface, refreshed when its seed moves */
 	uint32_t _copySeed;
 	BOOL _copiedOnce;
+	BOOL _biplanarRGB;         /* MTLPixelFormatRGB8_420_2P over a 4:2:0 surface: an RGBA8 copy, read-only */
+	uint8_t *_biplanarPixels;  /* its converted pixels, kept between refreshes */
 	RedwoodMetalTexture *_parent;   /* a view: the texture whose memory it shows (retained) */
 	NSUInteger _parentLevel, _parentSlice;
 	uint64_t _countedAt;            /* made by -newTextureWithDescriptor: and counted (rw_perf) */
@@ -2887,6 +2889,8 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 - (void)redwoodSetIOSurface:(void *)surface plane:(NSUInteger)plane;
 /* serve _iosurface by copying it in (a row length the GPU cannot import in place) */
 - (void)redwoodCopySurface;
+/* serve _iosurface (two planes, 4:2:0) as MTLPixelFormatRGB8_420_2P: an RGBA8 copy of it */
+- (void)redwoodCopyBiplanarRGB;
 /* a copy whose GPU writes have to go back out to its surface after the command buffer */
 - (BOOL)redwoodIsCopy;
 - (void)redwoodWriteBackCopy;
@@ -4330,6 +4334,56 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
+	/*
+	 * MTLPixelFormatRGB8_420_2P (540): a texture over BOTH planes of a 4:2:0 surface that reads as
+	 * RGB with green = Y, red = Cr, blue = Cb -- no colour conversion -- the chroma plane filtered up
+	 * to full size. VideoToolbox's VTMTSComputeFunction asks for it in mediaanalysisd. The Mali has
+	 * no such texture, so it is an RGBA8 texture of our own, converted from the surface whenever its
+	 * seed moves (-redwoodCopyBiplanarRGB). What an Apple GPU does was measured on an M4
+	 * (~/s20-probes/yuv/yuv.m on the Mac, 12 December): read() and sample() give the same values,
+	 * the chroma is bilinear with each chroma sample centred between its two luma columns and rows
+	 * (weights 9:3:3:1, clamped at the edges), and write() changes neither plane.
+	 */
+	if (shape.pixel_format == 540 && s != NULL) {
+		static size_t (*pc)(void *), (*wp)(void *, size_t), (*hp)(void *, size_t);
+		static uint32_t (*fmt)(void *);
+		if (pc == NULL) {
+			*(void **)&pc = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+			*(void **)&wp = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
+			*(void **)&hp = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+			*(void **)&fmt = dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
+		}
+		uint32_t four = fmt != NULL ? fmt(s) : 0;
+		if (pc == NULL || wp == NULL || hp == NULL || pc(s) != 2 || p != 0 ||
+		    (four != '420v' && four != '420f') || shape.width > wp(s, 0) || shape.height > hp(s, 0) ||
+		    shape.type != MTLTextureType2D || shape.mip_levels > 1 || shape.sample_count > 1 ||
+		    mesa.texture_create == NULL || mesa.texture_write == NULL) {
+			RW_AGAIN('E', "SURF", "no texture: MTLPixelFormatRGB8_420_2P is served over plane 0 of a "
+			    "two-plane 420v/420f surface as one 2D texture; this one is '%c%c%c%c' with %zu planes, "
+			    "plane %lu, %ux%u\n", (char)(four >> 24), (char)(four >> 16), (char)(four >> 8),
+			    (char)four, pc != NULL ? pc(s) : 0, (unsigned long)p, shape.width, shape.height);
+			return nil;
+		}
+		struct rwa_texture_shape inner = shape;
+		char why2[256];
+
+		inner.pixel_format = 70;   /* MTLPixelFormatRGBA8Unorm: r = Cr, g = Y, b = Cb, a = 1 */
+		inner.usage = (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+		struct rwa_texture *own = mesa.texture_create(_mesa, &inner, why2, sizeof(why2));
+		if (own == NULL) {
+			RW_AGAIN('E', "SURF", "no texture: an RGBA8 texture for an RGB8_420_2P surface: %s\n", why2);
+			return nil;
+		}
+		RW_AGAIN('I', "SURF", "MTLPixelFormatRGB8_420_2P over a '%c%c%c%c' surface (%ux%u): served as an "
+		    "RGBA8 copy (g = Y, r = Cr, b = Cb), converted when the surface changes\n",
+		    (char)(four >> 24), (char)(four >> 16), (char)(four >> 8), (char)four, shape.width, shape.height);
+		RedwoodMetalTexture *copy = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
+										texture:own
+										  shape:&shape];
+		[copy redwoodSetIOSurface:s plane:0];
+		[copy redwoodCopyBiplanarRGB];
+		return copy;
+	}
 	texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
 					  &took, why, sizeof(why));
 	/* a surface the GPU cannot import in place, only because of its row length: a texture of
@@ -4950,6 +5004,8 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 		Block_release(_userDeallocator);
 		_userDeallocator = NULL;
 	}
+	free(_biplanarPixels);
+	_biplanarPixels = NULL;
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
 		if (_countedAt != 0) {
@@ -5017,6 +5073,110 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	[self redwoodRefreshCopy];
 }
 
+- (void)redwoodCopyBiplanarRGB
+{
+	_biplanarRGB = YES;
+	[self redwoodCopySurface];
+}
+
+/* One 4:2:0 surface (plane 0 Y, plane 1 interleaved Cb Cr at half size each way) into RGBA8
+ * pixels r = Cr, g = Y, b = Cb, a = 255, the chroma filtered as an Apple GPU does it: chroma
+ * sample k sits between luma 2k and 2k+1, so luma 2k takes 1/4 of k-1 and 3/4 of k, luma 2k+1
+ * 3/4 of k and 1/4 of k+1, edges clamped; both directions, rounded to the nearest. */
+static void
+rw_biplanar_to_rgba(uint8_t *out, unsigned width, unsigned height, const uint8_t *luma, size_t luma_row,
+		    const uint8_t *chroma, size_t chroma_row, unsigned chroma_width, unsigned chroma_height)
+{
+	for (unsigned y = 0; y < height; y++) {
+		unsigned k = y >> 1;
+		int ya = (y & 1) ? (int)k + 1 : (int)k - 1, yb = (int)k;   /* `ya` weight 1, `yb` weight 3 */
+		if (ya < 0) ya = 0;
+		if (ya >= (int)chroma_height) ya = (int)chroma_height - 1;
+		if (yb >= (int)chroma_height) yb = (int)chroma_height - 1;
+		const uint8_t *cn = chroma + (size_t)yb * chroma_row, *cf = chroma + (size_t)ya * chroma_row;
+		const uint8_t *l = luma + (size_t)y * luma_row;
+		uint8_t *o = out + (size_t)y * width * 4;
+
+		for (unsigned x = 0; x < width; x++) {
+			unsigned j = x >> 1;
+			int xa = (x & 1) ? (int)j + 1 : (int)j - 1, xb = (int)j;
+			if (xa < 0) xa = 0;
+			if (xa >= (int)chroma_width) xa = (int)chroma_width - 1;
+			if (xb >= (int)chroma_width) xb = (int)chroma_width - 1;
+			for (unsigned c = 0; c < 2; c++) {
+				unsigned v = 9u * cn[2 * xb + c] + 3u * cn[2 * xa + c] + 3u * cf[2 * xb + c] + cf[2 * xa + c];
+				o[c == 0 ? 2 : 0] = (uint8_t)((v + 8) >> 4);   /* Cb -> b, Cr -> r */
+			}
+			o[1] = l[x];
+			o[3] = 255;
+			o += 4;
+		}
+	}
+}
+
+- (void)redwoodRefreshBiplanarRGB
+{
+	static uint32_t (*get_seed)(void *);
+	static int (*lock)(void *, uint32_t, uint32_t *), (*unlock)(void *, uint32_t, uint32_t *);
+	static void *(*base_of_plane)(void *, size_t);
+	static size_t (*row_of_plane)(void *, size_t), (*w_of_plane)(void *, size_t), (*h_of_plane)(void *, size_t);
+	static int looked;
+	char why[256];
+
+	if (!looked) {
+		*(void **)&get_seed = dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
+		*(void **)&lock = dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+		*(void **)&unlock = dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
+		*(void **)&base_of_plane = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+		*(void **)&row_of_plane = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+		*(void **)&w_of_plane = dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
+		*(void **)&h_of_plane = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+		looked = 1;
+	}
+	if (_iosurface == NULL || _texture == NULL || lock == NULL || unlock == NULL || base_of_plane == NULL ||
+	    row_of_plane == NULL || w_of_plane == NULL || h_of_plane == NULL || mesa.texture_write == NULL) {
+		return;
+	}
+	uint32_t seed = get_seed != NULL ? get_seed(_iosurface) : 0;
+
+	if (_copiedOnce && get_seed != NULL && seed == _copySeed) {
+		return;
+	}
+	if (_biplanarPixels == NULL) {
+		_biplanarPixels = malloc((size_t)_shape.width * _shape.height * 4);
+		if (_biplanarPixels == NULL) {
+			return;
+		}
+	}
+	if (lock(_iosurface, 1 /* kIOSurfaceLockReadOnly */, NULL) != 0) {
+		RW_AGAIN('E', "SURF", "an RGB8_420_2P surface could not be locked for reading\n");
+		return;
+	}
+	uint64_t t_copy = rw_now_ns();
+	const uint8_t *luma = base_of_plane(_iosurface, 0), *chroma = base_of_plane(_iosurface, 1);
+	unsigned cw = (unsigned)w_of_plane(_iosurface, 1), ch = (unsigned)h_of_plane(_iosurface, 1);
+
+	if (luma != NULL && chroma != NULL && cw > 0 && ch > 0) {
+		rw_biplanar_to_rgba(_biplanarPixels, _shape.width, _shape.height, luma, row_of_plane(_iosurface, 0),
+				    chroma, row_of_plane(_iosurface, 1), cw, ch);
+	}
+	unlock(_iosurface, 1, NULL);
+	const unsigned origin[3] = { 0, 0, 0 };
+	const unsigned size[3] = { _shape.width, _shape.height, 1 };
+
+	if (mesa.texture_write(_texture, 0, 0, origin, size, _biplanarPixels, (size_t)_shape.width * 4, why,
+	    sizeof(why)) != 0) {
+		RW_AGAIN('E', "SURF", "an RGB8_420_2P surface could not be written into its texture: %s\n", why);
+	}
+	_copySeed = seed;
+	_copiedOnce = YES;
+	pthread_mutex_lock(&rw_stats_lock);
+	rw_perf.copies++;
+	rw_perf.copy_bytes += (uint64_t)_shape.width * _shape.height * 4;
+	rw_perf.copy_ns += rw_now_ns() - t_copy;
+	pthread_mutex_unlock(&rw_stats_lock);
+}
+
 - (void)redwoodRefreshCopy
 {
 	static uint32_t (*get_seed)(void *);
@@ -5026,6 +5186,10 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	static int looked;
 	char why[256];
 
+	if (_biplanarRGB) {
+		[self redwoodRefreshBiplanarRGB];
+		return;
+	}
 	if (!looked) {
 		*(void **)&get_seed = dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
 		*(void **)&lock = dlsym(RTLD_DEFAULT, "IOSurfaceLock");
@@ -5077,7 +5241,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	pthread_mutex_unlock(&rw_stats_lock);
 }
 
-- (BOOL)redwoodIsCopy { return _copied && _iosurface != NULL; }
+- (BOOL)redwoodIsCopy { return _copied && _iosurface != NULL && !_biplanarRGB; }
 
 /*
  * The other direction of -redwoodRefreshCopy: what the GPU wrote into the copy, read back into
