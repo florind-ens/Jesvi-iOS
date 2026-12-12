@@ -301,6 +301,106 @@ rwd_surface_id(void *iosurface)
 	return get_id != NULL ? get_id(iosurface) : 0;
 }
 
+/*
+ * A two-plane surface the kernel did not lay out: planes == 2 and a plane's row length 0
+ * (seen 12 December on two-plane surfaces Photos uses: "chroma plane (offset 0, 0 bytes a
+ * row) would not import"). The IOSurface API in this process
+ * knows each plane's address and row length, so the layout is taken from it: offset =
+ * plane address - surface address, the frame the kernel's planeOffset uses. The same idea as
+ * MaliMetal's -newTextureWithDescriptor:iosurface:plane: (github.com/Ken-u/MaliMetal,
+ * BSD-2-Clause-Patent), which never asks its kernel. Only filled where the kernel gave
+ * nothing, and only where it fits inside the buffer the kernel would hand over.
+ */
+static void
+rwd_surface_planes_from_iosurface(void *iosurface, struct rwd_surface *surface)
+{
+	static size_t (*count)(void *), (*row)(void *, size_t), (*height)(void *, size_t);
+	static void *(*base)(void *), *(*plane_base)(void *, size_t);
+	static int looked;
+	static unsigned said;
+	uintptr_t b;
+	uint32_t old_format = surface->pixelFormat, old_planes = surface->planes;
+	int filled = 0, whole;
+
+	if (iosurface == NULL || surface->planes > 2) {
+		return;
+	}
+	if (!looked) {
+		*(void **)&count = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+		*(void **)&row = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+		*(void **)&height = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+		*(void **)&base = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+		*(void **)&plane_base = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+		looked = 1;
+	}
+	if (count == NULL || row == NULL || height == NULL || base == NULL || plane_base == NULL) {
+		return;
+	}
+	if (count(iosurface) != 2 || (b = (uintptr_t)base(iosurface)) == 0) {
+		if (surface->planes != 2 && surface->pixelFormat < 0x100 && said < 8) {
+			said++;
+			m2m_log('W', "SURF", "surface %u: the kernel says %u planes, FourCC 0x%08x; the "
+			    "IOSurface API %zu planes, base %s", surface->surface, surface->planes,
+			    surface->pixelFormat, count(iosurface), base(iosurface) ? "set" : "none");
+		}
+		return;
+	}
+	/* the kernel saw fewer planes than the surface has (a hand-made 420f surface, 12 December:
+	 * one plane, FourCC 0x66): its description of either plane is not the surface's, so both
+	 * are taken from the API, and only if both are there */
+	whole = surface->planes != 2;
+	if (whole) {
+		for (unsigned i = 0; i < 2; i++) {
+			uintptr_t pb = (uintptr_t)plane_base(iosurface, i);
+			size_t r = row(iosurface, i), h = height(iosurface, i);
+			if (pb < b || r == 0 || h == 0 || pb - b > UINT32_MAX || r > UINT32_MAX ||
+			    (uint64_t)(pb - b) + (uint64_t)r * h > surface->size) {
+				if (said < 8) {
+					said++;
+					m2m_log('W', "SURF", "surface %u: the kernel says %u planes (FourCC 0x%08x, "
+					    "%llu bytes); the IOSurface API's plane %u (at %ld, %zu a row, %zu rows) "
+					    "does not fit in it, so the kernel's description stands",
+					    surface->surface, surface->planes, surface->pixelFormat,
+					    (unsigned long long)surface->size, i, (long)(pb - b), r, h);
+				}
+				return;
+			}
+		}
+		surface->planeRowBytes[0] = surface->planeRowBytes[1] = 0;
+		surface->planes = 2;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uintptr_t pb = (uintptr_t)plane_base(iosurface, i);
+		size_t r = row(iosurface, i), h = height(iosurface, i);
+
+		if (pb < b || r == 0 || h == 0 || pb - b > UINT32_MAX || r > UINT32_MAX ||
+		    (uint64_t)(pb - b) + (uint64_t)r * h > surface->size) {
+			continue;
+		}
+		if (surface->planeRowBytes[i] == 0) {
+			surface->planeOffset[i] = (uint32_t)(pb - b);
+			surface->planeRowBytes[i] = (uint32_t)r;
+			filled = 1;
+		} else if (surface->planeOffset[i] != pb - b || surface->planeRowBytes[i] != r) {
+			if (said < 8) {
+				said++;
+				m2m_log('W', "SURF", "surface %u plane %u: the kernel says offset %u, %u bytes "
+				    "a row; the IOSurface API %lu, %zu (the kernel's is used)", surface->surface,
+				    i, surface->planeOffset[i], surface->planeRowBytes[i],
+				    (unsigned long)(pb - b), r);
+			}
+		}
+	}
+	if (filled && said < 8) {
+		said++;
+		m2m_log('I', "SURF", "surface %u: two planes the kernel did not lay out (it said %u planes, "
+		    "FourCC 0x%08x); taken from the IOSurface API: plane 0 at %u, %u a row; plane 1 at %u, "
+		    "%u a row; FourCC 0x%08x", surface->surface, old_planes, old_format, surface->planeOffset[0],
+		    surface->planeRowBytes[0], surface->planeOffset[1], surface->planeRowBytes[1],
+		    surface->pixelFormat);
+	}
+}
+
 int
 rwd_surface_fits_adreno(const struct rwd_surface *surface, unsigned bytes_per_pixel,
 			char *why, size_t why_size)
@@ -652,6 +752,7 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	if (rwd_surface_describe(connection, id, &surface, why, why_size) != 0) {
 		return NULL;
 	}
+	rwd_surface_planes_from_iosurface(iosurface, &surface);
 	/* One plane of a two-plane 4:2:0 surface as a single-plane texture: the luma plane in any
 	 * one-byte format (R8Unorm, R8Uint), the chroma plane at half the size in any two-byte one
 	 * (RG8Unorm, RG8Uint, R16Unorm, R16Uint) -- Apple's GPU reads the plane's bytes as the format
