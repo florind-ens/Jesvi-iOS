@@ -363,6 +363,136 @@ gnr_render(id self, SEL selector, void *sample_buffer, id input)
 	}
 }
 
+/*
+ * A photo filter (Vivid, Mono, ... -- Camera's CAMUserPreferenceDesiredPhotoModeEffectFilterType) is a
+ * colour cube, rendered by BWMetalColorCubeRenderer, which -[BWStreamingFilterNode provideMetalFilterRenderer]
+ * makes with no Metal command queue at all: nil is passed as a constant. With no queue the renderer's
+ * Metal stages come out without filter descriptors, and its init writes through one of them at address
+ * 0x8 -- mediaserverd crashed every ~5 s for as long as Camera stayed open with a filter chosen (2026-12-12).
+ *
+ * A queue of our own would draw the filter, but there is no Metal device here to make one on: even with
+ * boot-arg mediamtl=1 Metal's device list in mediaserverd is empty (measured 2026-12-12). Answering nil for
+ * the renderer stops the crash (both places that ask a resource provider for a renderer leave a nil one out
+ * of the render list), but the filter node still renders into a new buffer that nothing then writes, and
+ * the preview was green (all-zero YCbCr). So the colour filters (CIPhotoEffect...) are taken out of what the
+ * streaming filter node is told to render, and the preview is the picture as it is, exactly as with no
+ * filter chosen. The photograph is unaffected: Camera saves it unfiltered with the filter as an edit (.AAE)
+ * beside it. Should a Metal device ever be there, a queue is made on it and the filter is drawn.
+ */
+#define MTL_DEVICE_ARRAY        0x1e1efe9a0UL   /* Metal's static NSMutableArray *_deviceArray (see below) */
+static IMP original_color_cube_init;
+
+static id
+filter_command_queue(void)
+{
+	static dispatch_once_t once;
+	static id queue;
+
+	dispatch_once(&once, ^{
+		id (*create)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+		id device = create != NULL ? create() : nil, array = *(id *)(MTL_DEVICE_ARRAY + slide);
+		unsigned long held = 0;
+
+		/* MTLCreateSystemDefaultDevice() answers only for exactly one device in Metal's list: what the
+		 * list holds is said, and its first device taken when the function has none to give */
+		if (array != nil && ((BOOL (*)(id, SEL, Class))objc_msgSend)(array, sel_registerName("isKindOfClass:"),
+		    objc_getClass("NSArray"))) {
+			held = ((unsigned long (*)(id, SEL))objc_msgSend)(array, sel_registerName("count"));
+			if (device == nil && held > 0) {
+				device = ((id (*)(id, SEL))objc_msgSend)(array, sel_registerName("firstObject"));
+			}
+		}
+		if (device != nil) {
+			queue = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("newCommandQueue"));
+		}
+		say("redwood: mediaserverd: photo filters: Metal %s, %lu device(s) in its list%s, device %s, queue %s\n",
+		    create != NULL ? "loaded" : "NOT loaded", held, array != nil ? "" : " (no list)",
+		    device != nil ? object_getClassName(device) : "none", queue != nil ? "made" : "NONE");
+	});
+	return queue;
+}
+
+static id
+color_cube_init(id self, SEL selector, id queue, BOOL gamma)
+{
+	static unsigned said;
+
+	if (queue == nil) {
+		queue = filter_command_queue();
+	}
+	if (queue != nil) {
+		return ((id (*)(id, SEL, id, BOOL))original_color_cube_init)(self, selector, queue, gamma);
+	}
+	if (said++ < 4) {
+		say("redwood: mediaserverd: a colour filter renderer without a Metal command queue: none made\n");
+	}
+	objc_release(self);
+	return nil;
+}
+
+static IMP original_change_filters_style, original_change_filters;
+
+static const char *
+filter_name(id filter)
+{
+	id name = nil;
+
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(filter, sel_registerName("respondsToSelector:"), sel_registerName("name"))) {
+		name = ((id (*)(id, SEL))objc_msgSend)(filter, sel_registerName("name"));
+	}
+	if (name != nil && ((BOOL (*)(id, SEL, Class))objc_msgSend)(name, sel_registerName("isKindOfClass:"),
+	    objc_getClass("NSString"))) {
+		return ((const char *(*)(id, SEL))objc_msgSend)(name, sel_registerName("UTF8String"));
+	}
+	return object_getClassName(filter);
+}
+
+/* the filters without those a colour cube would render, when there is no queue to render them with */
+static id
+without_colour_filters(id filters)
+{
+	static unsigned said;
+	unsigned long n, dropped = 0;
+	id kept;
+
+	if (filters == nil || filter_command_queue() != nil ||
+	    !((BOOL (*)(id, SEL, Class))objc_msgSend)(filters, sel_registerName("isKindOfClass:"), objc_getClass("NSArray")) ||
+	    (n = ((unsigned long (*)(id, SEL))objc_msgSend)(filters, sel_registerName("count"))) == 0) {
+		return filters;
+	}
+	kept = ((id (*)(Class, SEL, unsigned long))objc_msgSend)(objc_getClass("NSMutableArray"),
+	    sel_registerName("arrayWithCapacity:"), n);
+	for (unsigned long i = 0; i < n; i++) {
+		id filter = ((id (*)(id, SEL, unsigned long))objc_msgSend)(filters, sel_registerName("objectAtIndex:"), i);
+		const char *name = filter_name(filter);
+
+		if (name != NULL && strncmp(name, "CIPhotoEffect", 13) == 0) {
+			dropped++;
+			if (said++ < 8) {
+				say("redwood: mediaserverd: photo filter %s left out of the preview (no Metal device to draw it)\n", name);
+			}
+			continue;
+		}
+		((void (*)(id, SEL, id))objc_msgSend)(kept, sel_registerName("addObject:"), filter);
+	}
+	return dropped != 0 ? kept : filters;
+}
+
+/* -[BWStreamingFilterNode changeToFilters:semanticStyle:animated:] */
+static void
+change_filters_style(id self, SEL selector, id filters, id style, BOOL animated)
+{
+	((void (*)(id, SEL, id, id, BOOL))original_change_filters_style)(self, selector, without_colour_filters(filters), style,
+	    animated);
+}
+
+/* -[BWStreamingFilterNode changeToFilters:animated:] */
+static void
+change_filters(id self, SEL selector, id filters, BOOL animated)
+{
+	((void (*)(id, SEL, id, BOOL))original_change_filters)(self, selector, without_colour_filters(filters), animated);
+}
+
 static bool
 is_node(id node, const char *name)
 {
@@ -403,6 +533,104 @@ time_photo_encoder(id output, CMSampleBufferRef sample_buffer)
 }
 
 /*
+ * The filter picker's live tiles (BWMultiFilterThumbnailNode: one 104x104 tile a filter, stacked in one
+ * picture) are drawn by the same colour cubes, and with no Metal device nothing draws them: the strip went
+ * out all zeros, green tiles (measured 2026-12-12). With no queue for the filters, each tile is the camera's
+ * picture as it is, scaled from the node's last input, so the picker shows the scene, unfiltered.
+ */
+static IMP original_thumbnail_render;
+static CVPixelBufferRef thumbnail_input;
+static pthread_mutex_t thumbnail_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* -[BWMultiFilterThumbnailNode renderSampleBuffer:forInput:] */
+static void
+thumbnail_render(id self, SEL selector, CMSampleBufferRef sample_buffer, id input)
+{
+	CVPixelBufferRef image = sample_buffer != NULL ? CMSampleBufferGetImageBuffer(sample_buffer) : NULL;
+
+	if (image != NULL && filter_command_queue() == nil) {
+		pthread_mutex_lock(&thumbnail_lock);
+		CVPixelBufferRetain(image);
+		if (thumbnail_input != NULL) {
+			CVPixelBufferRelease(thumbnail_input);
+		}
+		thumbnail_input = image;
+		pthread_mutex_unlock(&thumbnail_lock);
+	}
+	((void (*)(id, SEL, CMSampleBufferRef, id))original_thumbnail_render)(self, selector, sample_buffer, input);
+}
+
+static bool
+biplanar_8bit(CVPixelBufferRef image)
+{
+	OSType f = CVPixelBufferGetPixelFormatType(image);
+
+	return f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+}
+
+/* the tiles of a thumbnail strip about to leave the node, drawn from the camera's picture */
+static void
+fill_thumbnails(id output, CMSampleBufferRef sample_buffer)
+{
+	id node = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("node"));
+	CVPixelBufferRef out, in;
+	static bool said;
+
+	if (!is_node(node, "BWMultiFilterThumbnailNode") || filter_command_queue() != nil ||
+	    (out = CMSampleBufferGetImageBuffer(sample_buffer)) == NULL || !biplanar_8bit(out)) {
+		return;
+	}
+	pthread_mutex_lock(&thumbnail_lock);
+	in = thumbnail_input != NULL ? CVPixelBufferRetain(thumbnail_input) : NULL;
+	pthread_mutex_unlock(&thumbnail_lock);
+	if (in == NULL || !biplanar_8bit(in) || CVPixelBufferLockBaseAddress(in, kCVPixelBufferLock_ReadOnly) != 0) {
+		if (in != NULL) {
+			CVPixelBufferRelease(in);
+		}
+		return;
+	}
+	if (CVPixelBufferLockBaseAddress(out, 0) == 0) {
+		size_t ow = CVPixelBufferGetWidth(out), oh = CVPixelBufferGetHeight(out);
+		size_t iw = CVPixelBufferGetWidth(in), ih = CVPixelBufferGetHeight(in);
+		size_t tile = ow != 0 && ow <= oh ? ow : oh;          /* square tiles along the longer side */
+		const uint8_t *iy = CVPixelBufferGetBaseAddressOfPlane(in, 0), *ic = CVPixelBufferGetBaseAddressOfPlane(in, 1);
+		uint8_t *oy = CVPixelBufferGetBaseAddressOfPlane(out, 0), *oc = CVPixelBufferGetBaseAddressOfPlane(out, 1);
+		size_t iys = CVPixelBufferGetBytesPerRowOfPlane(in, 0), ics = CVPixelBufferGetBytesPerRowOfPlane(in, 1);
+		size_t oys = CVPixelBufferGetBytesPerRowOfPlane(out, 0), ocs = CVPixelBufferGetBytesPerRowOfPlane(out, 1);
+		/* the centre square of the input, so a tile is not squeezed */
+		size_t side = iw < ih ? iw : ih, x0 = (iw - side) / 2, y0 = (ih - side) / 2;
+
+		if (tile >= 2 && side >= 2 && iy != NULL && ic != NULL && oy != NULL && oc != NULL) {
+			for (size_t r = 0; r < oh; r++) {
+				size_t sy = y0 + (r % tile) * side / tile;
+
+				for (size_t c = 0; c < ow; c++) {
+					oy[r * oys + c] = iy[sy * iys + x0 + (c % tile) * side / tile];
+				}
+			}
+			for (size_t r = 0; r < oh / 2; r++) {
+				size_t sy = (y0 + (2 * r % tile) * side / tile) / 2;
+
+				for (size_t c = 0; c < ow / 2; c++) {
+					size_t sx = (x0 + (2 * c % tile) * side / tile) / 2;
+
+					oc[r * ocs + 2 * c] = ic[sy * ics + 2 * sx];
+					oc[r * ocs + 2 * c + 1] = ic[sy * ics + 2 * sx + 1];
+				}
+			}
+			if (!said) {
+				said = true;
+				say("redwood: mediaserverd: filter picker tiles (%zux%zu) drawn unfiltered from the camera's %zux%zu picture\n",
+				    ow, oh, iw, ih);
+			}
+		}
+		CVPixelBufferUnlockBaseAddress(out, 0);
+	}
+	CVPixelBufferUnlockBaseAddress(in, kCVPixelBufferLock_ReadOnly);
+	CVPixelBufferRelease(in);
+}
+
+/*
  * A node's output given no sample buffer at all, which no node takes: the session's audio source
  * (-[BWAudioSourceNode _generateSamples]), whose audio unit never started here (see audio_source_start
  * above), fills the silence by a timer with buffers it fails to make and emits them all the same --
@@ -426,6 +654,7 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 		return;
 	}
 	time_photo_encoder(self, sample_buffer);
+	fill_thumbnails(self, sample_buffer);
 	{
 		static uint64_t audio_emits;
 		id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
@@ -588,6 +817,14 @@ static struct replacement {
 	{ "FigCaptureStillImageSettings", "qualityPrioritization", 0x1a1f533dcUL,
 	  (IMP)quality_prioritization, &original_quality_prioritization, true, false },
 	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1a1ec83b8UL, (IMP)gnr_render, NULL, true, false },
+	{ "BWMetalColorCubeRenderer", "initWithMetalCommandQueue:mixInGammaDomain:", 0x1a20cdc7cUL,
+	  (IMP)color_cube_init, &original_color_cube_init, true, false },
+	{ "BWStreamingFilterNode", "changeToFilters:semanticStyle:animated:", 0x1a1ff5b68UL,
+	  (IMP)change_filters_style, &original_change_filters_style, true, false },
+	{ "BWStreamingFilterNode", "changeToFilters:animated:", 0x1a1f2111cUL,
+	  (IMP)change_filters, &original_change_filters, true, false },
+	{ "BWMultiFilterThumbnailNode", "renderSampleBuffer:forInput:", 0x1a203d680UL,
+	  (IMP)thumbnail_render, &original_thumbnail_render, true, false },
 	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
 	/* (expected 1: any address -- the getter is only wrapped, and says in the log when it changes something) */
 	{ "FigCaptureMovieFileRecordingSettings", "videoSettings", 1, (IMP)movie_video_settings, &original_movie_video_settings,
@@ -631,7 +868,6 @@ static struct replacement {
  * reasonably want Metal in one and not the other. Either way the metallib has to be in the image first,
  * or the same assertion comes straight back.
  */
-#define MTL_DEVICE_ARRAY        0x1e1efe9a0UL   /* Metal's static NSMutableArray *_deviceArray */
 
 extern id objc_retain(id object);
 
