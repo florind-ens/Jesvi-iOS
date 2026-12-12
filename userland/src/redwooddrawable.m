@@ -419,6 +419,14 @@ static const struct rwd_format rwd_formats[] = {
 	{  90, 'R10k', 4, 0, "a ten-bit RGB format" },
 	{  94, 'l10r', 4, 1, "a ten-bit RGB format" },
 	{ 115, 'RGhA', 8, 0, "MTLPixelFormatRGBA16Float" },
+	/* Integer formats have no FourCC of their own, and Apple's Metal does not ask for one: on an
+	 * M4 (~/s20-probes/yuv/intsurf2.m, 12 December) R8Uint and RGBA32Uint were made over every
+	 * FourCC CoreVideo knows and over raw codes 0-0x2f, at any bytes per element, so long as the
+	 * rows hold the texture. A FourCC of 0 in this table means the same: any single-plane
+	 * surface whose rows fit (rwd_surface_fits_adreno). Photos asks for both (its 'no drawable'
+	 * lines when Metal was on in MobileSlideShow, 12 December). */
+	{  13, 0, 1, 0, "MTLPixelFormatR8Uint" },
+	{ 123, 0, 16, 0, "MTLPixelFormatRGBA32Uint" },
 	/* two planes, 4:2:0, full and video range: the luma plane's one byte a pixel is what is
 	 * checked here; the chroma plane is the kernel's to describe (planeOffset/planeRowBytes) */
 	{ 500, '420f', 1, 0, "MTLPixelFormatYCBCR8_420_2P" },
@@ -436,7 +444,8 @@ static int
 rwd_fourcc_serves(unsigned metal, uint32_t fourcc)
 {
 	for (size_t i = 0; i < sizeof(rwd_formats) / sizeof(rwd_formats[0]); i++) {
-		if (rwd_formats[i].metal == metal && rwd_formats[i].fourcc == fourcc && !rwd_formats[i].substituted) {
+		if (rwd_formats[i].metal == metal && (rwd_formats[i].fourcc == fourcc || rwd_formats[i].fourcc == 0) &&
+		    !rwd_formats[i].substituted) {
 			return 1;
 		}
 	}
@@ -704,6 +713,19 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 		    want->pixel_format, (char)(fourcc >> 24),
 		    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
 		return NULL;
+	}
+	if (fourcc == 0) {
+		static uint64_t said[16];
+		uint64_t key = ((uint64_t)want->pixel_format << 32) | surface.pixelFormat;
+		unsigned k;
+		for (k = 0; k < 16 && said[k] != 0 && said[k] != key; k++) {
+		}
+		if (k < 16 && said[k] == 0) {
+			said[k] = key;
+			m2m_log('I', "SURF", "Metal format %u over a 0x%08x surface (%ux%u, %u bytes a row): "
+			    "an integer format, which takes any FourCC whose rows fit", want->pixel_format,
+			    surface.pixelFormat, surface.width, surface.height, surface.rowBytes);
+		}
 	}
 	if (rwd_surface_fits_adreno(&surface, bytes_per_pixel, why, why_size) != 0) {
 		/* a row length the GPU cannot address in place, and nothing else wrong: the caller
