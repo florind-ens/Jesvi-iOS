@@ -345,7 +345,20 @@ static bool cam_s20_rear_slow;   /* the fast rear bus failed once this boot: hal
  * Root-only writes; each session takes one snapshot. Default zero preserves behavior. */
 static int cam_s20_rear_diag;
 void redwood_camera_s20_rear_cool(void);
+void redwood_camera_s20_rear_idle(void);
 static bool cam_s20_rear_warm;
+/*
+ * Samsung's retention for the rear main (2026-12-12; is-cis-2ld.c, x1slte DT scenario_retention_on): at the warm
+ * timeout every rail goes off EXCEPT VDDIO_1.8V_CAM (S2MPB03 LDO3), reset held low, and the sensor keeps its RAM --
+ * the 7354-record global table. Each stream off arms the sensor's checksum of that RAM (0x010E); the next start
+ * reads it (0x100E == 1: intact) and sends only the mode table, otherwise the global table as before.
+ * kern.redwood.camera_rear_retain (root, default 0 = off): 1 lets the warm timeout go to retention instead of off.
+ * Anything that wants the rear really off (an auxiliary camera, which switches LDO3 itself; a forced cold start;
+ * a warm sensor that does not answer) calls redwood_camera_s20_rear_cool(), which takes retention down too.
+ */
+static int cam_s20_rear_retain;
+static bool cam_s20_rear_retained;     /* only LDO3 on, reset low: the state redwood_camera_s20_rear_idle() left */
+static bool cam_s20_rear_crc_armed;    /* the last stream off armed the RAM checksum */
 static struct {
 	uint8_t p02[3], p03[3];
     struct cam_main_voltage voltage;
@@ -414,6 +427,8 @@ cam_s20_identify(const uint64_t *v, unsigned n, char *out, size_t cap)
 	char acked[96] = "";
 	bool pmic03_ready = false, sensor_ready = false, clock_ready = false, rails02 = false, rails03 = false;
 	bool ok = false, sensor_ack = false, warm_start = false, cold_again = false;
+	bool retained_start = false, retained_crc = false;
+	const uint64_t session_t0 = mach_absolute_time();
     struct cam_main_voltage voltage={0};
 	unsigned diag = (unsigned)__atomic_load_n(&cam_s20_rear_diag, __ATOMIC_RELAXED);
 	uint32_t clock_offsets[4] = { CMU_CIS_CLK0_MUX, CMU_CIS_CLK0_DIV, CMU_CIS_CLK0_GATE, CMU_CIS_CLK0_QCH };
@@ -455,6 +470,19 @@ cam_s20_identify(const uint64_t *v, unsigned n, char *out, size_t cap)
 		for (i = 0; i < 4; i++) clock[i] = cam_s20_rear_cold.clock[i];
 		warm_start = true;
 		goto warm_bus;
+	}
+	if (cam_s20_rear_retained) {
+		/*
+		 * Retention: only LDO3 is still on. The power-up below is the cold one (LDO3's enable is already set); what
+		 * the eventual real power-down goes back to is the snapshot from before the rear was first powered, as for a
+		 * warm start. From here this session owns the state: a failure takes LDO3 down with the rest.
+		 */
+		memcpy(p02, cam_s20_rear_cold.p02, sizeof(p02));
+		memcpy(p03, cam_s20_rear_cold.p03, sizeof(p03));
+		reset_con = cam_s20_rear_cold.reset_con; reset_dat = cam_s20_rear_cold.reset_dat; reset_pud = cam_s20_rear_cold.reset_pud;
+		mclk_con = cam_s20_rear_cold.mclk_con; mclk_dat = cam_s20_rear_cold.mclk_dat; mclk_pud = cam_s20_rear_cold.mclk_pud;
+		cam_s20_rear_retained = false;
+		retained_start = true;
 	}
 cold_start:
     (void)snprintf(phase,sizeof(phase),"primary board voltages");
@@ -541,7 +569,17 @@ read_id:
 		uint64_t t0 = mach_absolute_time(), ns;
 
 		(void)snprintf(stream_phase, sizeof(stream_phase), "global A3");
-		if (warm_start) {
+		cam_s20_rear_crc_armed = false;
+		if (retained_start) {
+			/* Samsung's sensor_2ld_cis_retention_crc_check(): api_ro_checksum_on_ram_passed */
+			uint8_t crc = 0;
+
+			retained_crc = cam_3j1_write16(&sensor_bus, 0xFCFC, 0x4000) && cam_3j1_read8(&sensor_bus, 0x100E, &crc) &&
+			    crc == 0x01 && cam_3j1_write16(&sensor_bus, 0x0600, 0x0000);   /* (Samsung: "init pattern") */
+			printf("camera: rear: retention RAM check 0x100E=%02x: %s\n", crc,
+			    retained_crc ? "intact, global table skipped" : "failed, global table sent");
+		}
+		if (warm_start || retained_crc) {
 			/* (the global table is in the sensor since its cold start) */
 		} else if (!cam_3j1_apply(&sensor_bus, redwood_2ld_global_a3, REDWOOD_2LD_GLOBAL_A3_WORDS)) {
 			/* the faster bus did not take it: the old speed, again from the top, and for the rest of this boot */
@@ -689,6 +727,14 @@ read_id:
 			rx_cmn = cam_s20_rd(rx_csi, 0x0004);
 		}
 		(void)snprintf(stream_phase, sizeof(stream_phase), "stream on");
+		{
+			uint64_t since;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - session_t0, &since);
+			printf("camera: rear: %s start, stream on %llu ms after the session began\n",
+			    warm_start ? "warm" : retained_crc ? "retained" : retained_start ? "retained (RAM lost)" : "cold",
+			    since / 1000000ULL);
+		}
 		/* a fixed indoor exposure for the test: 16384 of the mode's 22564 lines (~24 ms), analog gain 4x (0x20 = 1x) */
 		if (rx_test && (!cam_3j1_write16(&sensor_bus, 0xFCFC, 0x4000) ||
 		    /* (lines + 100000 * g: gain code g -- 1 1x, 4 4x, 8 8x, 16 16x -- with that exposure, for dark frames) */
@@ -815,6 +861,15 @@ read_id:
 			rx_fc_after = cam_s20_rd(rx_csi, 0x0500);
 			rx_irq = cam_s20_rd(rx_csi, 0x0014);
 		}
+		if (__atomic_load_n(&cam_s20_rear_retain, __ATOMIC_RELAXED) == 1) {
+			/*
+			 * Samsung's sensor_2ld_cis_stream_off(): the RAM checksum armed while the sensor still streams; it is
+			 * worked out at the stream off below (Samsung waits 10 ms; the 40 ms here covers it).
+			 */
+			cam_s20_rear_crc_armed = cam_3j1_write16(&sensor_bus, 0x6028, 0x3000) &&
+			    cam_3j1_write16(&sensor_bus, 0x602A, 0x0484) && cam_3j1_write16(&sensor_bus, 0x6F12, 0x0100) &&
+			    cam_3j1_write16(&sensor_bus, 0xFCFC, 0x4000) && cam_3j1_write16(&sensor_bus, 0x010E, 0x0100);
+		}
 		(void)cam_3j1_write16(&sensor_bus, 0x0100, 0x0000);
 		cam_s20_wait_ms(40);
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -865,8 +920,9 @@ cleanup:
 			}
 			if (sensor_ready) redwood_bbi2c_restore(&sensor_bus);
 			if (pmic03_ready) redwood_bbi2c_restore(&cam_pmic03_bus);
-			(void)snprintf(out, cap, "{\"camera\":\"S5K2LD\",\"result\":\"ok\",\"stream\":\"%s\",\"start\":\"%s\",\"kept_warm\":true}\n",
-			    stream_phase, warm_start ? "warm" : "cold");
+			(void)snprintf(out, cap, "{\"camera\":\"S5K2LD\",\"result\":\"ok\",\"stream\":\"%s\",\"start\":\"%s\",\"kept_warm\":true,\"crc_armed\":%s}\n",
+			    stream_phase, warm_start ? "warm" : retained_crc ? "retained" : retained_start ? "retained-crc-fail" : "cold",
+			    cam_s20_rear_crc_armed ? "true" : "false");
 			return;
 		}
 		cam_s20_rear_warm = false;      /* (a session that failed, or a bounded test: all the way down) */
@@ -908,19 +964,25 @@ cleanup:
 	}
 }
 
-/* The warm rear main all the way down, as a session's end used to leave it (the camera thread, when nobody has used
- * a camera for a while). */
-void
-redwood_camera_s20_rear_cool(void)
+/*
+ * The warm rear main down, as a session's end used to leave it (the camera thread, when nobody has used a camera
+ * for a while). keep_io: Samsung's scenario_retention_on -- the same steps without VDDIO (LDO3), reset left driven
+ * low, the sensor keeping its RAM. Without keep_io, from warm or from retention, all the way down.
+ */
+static void
+cam_s20_rear_down(bool keep_io)
 {
 	volatile uint8_t *reset = redwood_gpio_bank(PINCTRL_CMGP_PHYS, PINCTRL_CMGP_GPM22);
 	volatile uint8_t *mclk = redwood_gpio_bank(PINCTRL_PERIC1_PHYS, PINCTRL_PERIC1_GPC0);
 	volatile uint8_t *cmu = (volatile uint8_t *)cam_s20_io_map(CMU_TOP_PHYS, 0x4000);
 	const uint8_t *p02 = cam_s20_rear_cold.p02, *p03 = cam_s20_rear_cold.p03;
+	const bool from_warm = cam_s20_rear_warm;
 	char report[160];
 
-	if (!cam_s20_rear_warm || cmu == NULL) return;
+	if ((!cam_s20_rear_warm && !cam_s20_rear_retained) || cmu == NULL) return;
+	if (!from_warm) keep_io = false;         /* (retention only follows warm) */
 	cam_s20_rear_warm = false;
+	cam_s20_rear_retained = false;
 	cam_pmic03_bus.bank = redwood_gpio_bank(PINCTRL_CMGP_PHYS, PINCTRL_CMGP_GPM0);
 	cam_pmic03_bus.sda_bank = redwood_gpio_bank(PINCTRL_CMGP_PHYS, PINCTRL_CMGP_GPM1);
 	if (!redwood_bbi2c_setup(&cam_pmic03_bus, false, report, sizeof(report))) {
@@ -928,23 +990,45 @@ redwood_camera_s20_rear_cool(void)
 		return;
 	}
 	(void)redwood_gpio_set(reset, 0, 0);
-	(void)redwood_gpio_set(mclk, 0, 0);
-	redwood_gpio_func(mclk, 0, REDWOOD_GPIO_OUTPUT);
-	cam_s20_wr(cmu, CMU_CIS_CLK0_GATE, cam_s20_rear_cold.clock[2]);
-	cam_s20_wr(cmu, CMU_CIS_CLK0_QCH, cam_s20_rear_cold.clock[3]);
-	cam_s20_wr(cmu, CMU_CIS_CLK0_DIV, cam_s20_rear_cold.clock[1]);
-	cam_s20_wr(cmu, CMU_CIS_CLK0_MUX, cam_s20_rear_cold.clock[0]);
-	(void)redwood_s2mpb02_camera_bits(CAM_S2MPB02_LDO14, 0x80, p02[2] & 0x80);
-	(void)cam_s20_pmic03_bits(CAM_S2MPB03_LDO2, p03[0], p03[0] & 0x80);
-	(void)redwood_s2mpb02_camera_bits(CAM_S2MPB02_LDO1, 0x80, p02[1] & 0x80);
-	(void)cam_s20_pmic03_bits(CAM_S2MPB03_LDO5, p03[2], p03[2] & 0x80);
-	(void)cam_s20_pmic03_bits(CAM_S2MPB03_LDO3, p03[1], p03[1] & 0x80);
-	(void)redwood_s2mpb02_camera_bits(CAM_S2MPB02_BUCK2, 0xc0, p02[0] & 0xc0);
-    if(cam_s20_rear_cold.voltage.changed&&!main_voltages(&cam_s20_rear_cold.voltage,true))cam_s20_stream_exposure_failed=true;
-	redwood_gpio_restore(reset, 0, cam_s20_rear_cold.reset_con & 0xfU, cam_s20_rear_cold.reset_pud & 0xfU, cam_s20_rear_cold.reset_dat & 1U);
-	redwood_gpio_restore(mclk, 0, cam_s20_rear_cold.mclk_con & 0xfU, cam_s20_rear_cold.mclk_pud & 0xfU, cam_s20_rear_cold.mclk_dat & 1U);
+	if (from_warm) {
+		(void)redwood_gpio_set(mclk, 0, 0);
+		redwood_gpio_func(mclk, 0, REDWOOD_GPIO_OUTPUT);
+		cam_s20_wr(cmu, CMU_CIS_CLK0_GATE, cam_s20_rear_cold.clock[2]);
+		cam_s20_wr(cmu, CMU_CIS_CLK0_QCH, cam_s20_rear_cold.clock[3]);
+		cam_s20_wr(cmu, CMU_CIS_CLK0_DIV, cam_s20_rear_cold.clock[1]);
+		cam_s20_wr(cmu, CMU_CIS_CLK0_MUX, cam_s20_rear_cold.clock[0]);
+		(void)redwood_s2mpb02_camera_bits(CAM_S2MPB02_LDO14, 0x80, p02[2] & 0x80);
+		(void)cam_s20_pmic03_bits(CAM_S2MPB03_LDO2, p03[0], p03[0] & 0x80);
+		(void)redwood_s2mpb02_camera_bits(CAM_S2MPB02_LDO1, 0x80, p02[1] & 0x80);
+		(void)cam_s20_pmic03_bits(CAM_S2MPB03_LDO5, p03[2], p03[2] & 0x80);
+	}
+	if (!keep_io) (void)cam_s20_pmic03_bits(CAM_S2MPB03_LDO3, p03[1], p03[1] & 0x80);
+	if (from_warm) {
+		(void)redwood_s2mpb02_camera_bits(CAM_S2MPB02_BUCK2, 0xc0, p02[0] & 0xc0);
+		/* (the board voltages are on LDO2, LDO5 and an S2MPB02 output, all off by now; never LDO3) */
+		if(cam_s20_rear_cold.voltage.changed&&!main_voltages(&cam_s20_rear_cold.voltage,true))cam_s20_stream_exposure_failed=true;
+		redwood_gpio_restore(mclk, 0, cam_s20_rear_cold.mclk_con & 0xfU, cam_s20_rear_cold.mclk_pud & 0xfU, cam_s20_rear_cold.mclk_dat & 1U);
+	}
+	if (!keep_io)
+		redwood_gpio_restore(reset, 0, cam_s20_rear_cold.reset_con & 0xfU, cam_s20_rear_cold.reset_pud & 0xfU, cam_s20_rear_cold.reset_dat & 1U);
 	redwood_bbi2c_restore(&cam_pmic03_bus);
-	printf("camera: rear: powered down after 20 s without a camera in use\n");
+	cam_s20_rear_retained = keep_io;
+	printf("camera: rear: %s\n", keep_io ? "retention after 20 s without a camera in use (VDDIO on, reset low)" :
+	    from_warm ? "powered down after 20 s without a camera in use" : "retention ended: powered down");
+}
+
+/* All the way down, from warm or from retention (no-op when already down). */
+void
+redwood_camera_s20_rear_cool(void)
+{
+	cam_s20_rear_down(false);
+}
+
+/* The camera thread's warm timeout: retention when it is switched on and the last stream off armed the checksum. */
+void
+redwood_camera_s20_rear_idle(void)
+{
+	cam_s20_rear_down(__atomic_load_n(&cam_s20_rear_retain, __ATOMIC_RELAXED) == 1 && cam_s20_rear_crc_armed);
 }
 
 /* Front SAK3J1 candidate. Uses only the x1slte overlay's VT rails, HSI2C1, reset and MCLK1. */
@@ -1137,6 +1221,18 @@ cam_s20_rear_diag_sysctl(struct sysctl_oid *oidp, __unused void *arg1,
 }
 
 static int
+cam_s20_rear_retain_sysctl(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&cam_s20_rear_retain, __ATOMIC_RELAXED);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 0 && value != 1) return EINVAL;
+    /* (0 takes effect at the next warm timeout; a sensor already in retention ends it at its next session's end) */
+    __atomic_store_n(&cam_s20_rear_retain, value, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static int
 cam_s20_rear_i2c_sysctl(struct sysctl_oid *oidp,__unused void *arg1,__unused int arg2,struct sysctl_req *req) {
     int value=__atomic_load_n(&cam_s20_rear_i2c_half_us,__ATOMIC_RELAXED);
     int error=sysctl_handle_int(oidp,&value,0,req);
@@ -1150,6 +1246,8 @@ SYSCTL_PROC(_kern_redwood, OID_AUTO, camera_rear_i2c, CTLTYPE_INT | CTLFLAG_RW |
     0,0,cam_s20_rear_i2c_sysctl,"I","Next primary setup I2C half-period:1 or2us; NACK fallback remains2");
 SYSCTL_PROC(_kern_redwood, OID_AUTO, camera_rear_diag, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, cam_s20_rear_diag_sysctl, "I", "Next rear session: bit0 no group hold; bit1 cold start");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, camera_rear_retain, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, cam_s20_rear_retain_sysctl, "I", "Rear main warm timeout: 0 all off (default); 1 Samsung retention (VDDIO kept)");
 int redwood_camera_s20_turn;    /* kern.redwood.camera_turn: libredwood-media turns the front camera's pictures (bit 0) */
 SYSCTL_INT(_kern_redwood, OID_AUTO, camera_turn, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &redwood_camera_s20_turn, 0, "");
 SYSCTL_PROC(_kern_redwood, OID_AUTO, camera_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -3057,6 +3155,8 @@ static bool cam_s20_aux_run(bool gw2, bool stream, bool raw, const uint64_t *arg
     if(!cap)return false;
     if((!raw&&n)||(raw&&(n>(gw2?3U:2U)||(gw2&&n==3&&args[2]>1)||!ax_2la_controls_valid(requested_lines,requested_gain)))){snprintf(out,cap,"{\"camera\":\"%s\",\"result\":\"bad_arguments\"}\n",sensor);return false;}
     if(!session&&!redwood_camera_aux_acquire())goto report;
+    /* GW2's sequence switches CAM IO1.8 (S2MPB03 LDO3) itself: a rear main in retention goes all the way down first */
+    redwood_camera_s20_rear_cool();
     if(raw&&!fn){
         lck_mtx_lock(&cam_frame_lock);
         if(cam_frame_copy)kfree_data(cam_frame_copy,cam_frame_size);

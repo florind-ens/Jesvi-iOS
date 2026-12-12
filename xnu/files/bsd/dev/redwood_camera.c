@@ -3266,6 +3266,7 @@ extern void redwood_camera_s20_set_full(bool full);
 extern void redwood_camera_s20_set_rear(bool rear);
 extern bool redwood_camera_s20_rear_is_warm(void);
 extern void redwood_camera_s20_rear_cool(void);
+extern void redwood_camera_s20_rear_idle(void);
 extern bool redwood_camera_s20_rear_full(void);
 extern void redwood_camera_s20_select_rear_mode(int full);
 extern void redwood_camera_s20_set_ultra(bool ultra);
@@ -4341,13 +4342,14 @@ serve_ios(void)
 		while (!broken && (ios_aux_busy || (!(ios_open && ios_wanted) && ios_switch_to == 0))) {
             if(ios_aux_busy){(void)msleep(&ios_open,&ios_lock,PZERO,"redwood-camera-aux",NULL);continue;}
 			if (s20_real && redwood_camera_s20_rear_is_warm()) {
-				/* the rear main waits warm for 20 s (a fast start), then goes all the way down */
+				/* the rear main waits warm for 20 s (a fast start), then goes all the way down -- or, with
+				 * kern.redwood.camera_rear_retain=1, into Samsung's retention (only VDDIO on) */
 				struct timespec ts = { 20, 0 };
 
 				if (msleep(&ios_open, &ios_lock, PZERO, "redwood-camera-warm", &ts) == EWOULDBLOCK) {
 					ios_session_active=true;
                     lck_mtx_unlock(&ios_lock);
-					redwood_camera_s20_rear_cool();
+					redwood_camera_s20_rear_idle();
 					lck_mtx_lock(&ios_lock);
                     ios_session_active=false;
 				}
