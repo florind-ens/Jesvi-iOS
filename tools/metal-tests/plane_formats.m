@@ -1,7 +1,9 @@
 /* planes: single-plane textures over plane 0 / plane 1 of a 420f surface, as Photos asks (R8Uint luma,
  * R16Uint chroma), and the other one- and two-byte formats. Rows 128, 144 and a CoreVideo-made surface.
- * 12 December 2026: the CoreVideo and 144-row cases identical on an M4 and on the S20; the hand-made 128-row
- * surface is refused on the S20 because the kernel describes its FourCC as 0x66 (open). */
+ * 12 December 2026: the CoreVideo and 144-row cases identical on an M4 and on the S20. The hand-made 128-row
+ * surface was refused on the S20 because this test passed @('420f'), which boxes the char 'f' (0x66), as
+ * its FourCC; the kernel kept what it was given. Fixed 13 December with the cast; plane_frag.m reads the same
+ * surfaces with the fix and matches the M4 on all three. */
 #import <Metal/Metal.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <CoreVideo/CoreVideo.h>
@@ -18,7 +20,7 @@ int main(int argc, char **argv) {
     int W = 126, H = 126, row = rows[r], crow = rows[r], csize = crow * 63;
     NSDictionary *p0 = @{(id)kIOSurfacePlaneWidth:@(W),(id)kIOSurfacePlaneHeight:@(H),(id)kIOSurfacePlaneBytesPerElement:@1,(id)kIOSurfacePlaneBytesPerRow:@(row),(id)kIOSurfacePlaneOffset:@0,(id)kIOSurfacePlaneSize:@(row*H)};
     NSDictionary *p1 = @{(id)kIOSurfacePlaneWidth:@(W/2),(id)kIOSurfacePlaneHeight:@(H/2),(id)kIOSurfacePlaneBytesPerElement:@2,(id)kIOSurfacePlaneBytesPerRow:@(crow),(id)kIOSurfacePlaneOffset:@(row*H),(id)kIOSurfacePlaneSize:@(csize)};
-    IOSurfaceRef s = row == 0 ? NULL : IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth:@(W),(id)kIOSurfaceHeight:@(H),(id)kIOSurfacePixelFormat:@('420f'),(id)kIOSurfaceAllocSize:@(row*H+csize),(id)kIOSurfacePlaneInfo:@[p0,p1],(id)kIOSurfaceIsGlobal:@YES});
+    IOSurfaceRef s = row == 0 ? NULL : IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth:@(W),(id)kIOSurfaceHeight:@(H),(id)kIOSurfacePixelFormat:@((uint32_t)'420f'),(id)kIOSurfaceAllocSize:@(row*H+csize),(id)kIOSurfacePlaneInfo:@[p0,p1],(id)kIOSurfaceIsGlobal:@YES});
     if (row == 0) {   /* made by CoreVideo, as Photos' thumbnails are: the kernel knows its planes */
       CVPixelBufferRef pb = NULL;
       CVPixelBufferCreate(NULL, W, H, '420f', (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}}, &pb);
