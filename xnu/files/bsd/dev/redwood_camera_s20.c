@@ -352,11 +352,12 @@ static bool cam_s20_rear_warm;
  * timeout every rail goes off EXCEPT VDDIO_1.8V_CAM (S2MPB03 LDO3), reset held low, and the sensor keeps its RAM --
  * the 7354-record global table. Each stream off arms the sensor's checksum of that RAM (0x010E); the next start
  * reads it (0x100E == 1: intact) and sends only the mode table, otherwise the global table as before.
- * kern.redwood.camera_rear_retain (root, default 0 = off): 1 lets the warm timeout go to retention instead of off.
+ * kern.redwood.camera_rear_retain (root): 1 (the default since 2026-12-12, after the live test: a start from retention
+ * streamed after 274 ms against 2216 ms cold) lets the warm timeout go to retention; 0 takes the rear all the way off.
  * Anything that wants the rear really off (an auxiliary camera, which switches LDO3 itself; a forced cold start;
  * a warm sensor that does not answer) calls redwood_camera_s20_rear_cool(), which takes retention down too.
  */
-static int cam_s20_rear_retain;
+static int cam_s20_rear_retain = 1;
 static bool cam_s20_rear_retained;     /* only LDO3 on, reset low: the state redwood_camera_s20_rear_idle() left */
 static bool cam_s20_rear_crc_armed;    /* the last stream off armed the RAM checksum */
 static struct {
@@ -1247,7 +1248,7 @@ SYSCTL_PROC(_kern_redwood, OID_AUTO, camera_rear_i2c, CTLTYPE_INT | CTLFLAG_RW |
 SYSCTL_PROC(_kern_redwood, OID_AUTO, camera_rear_diag, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, cam_s20_rear_diag_sysctl, "I", "Next rear session: bit0 no group hold; bit1 cold start");
 SYSCTL_PROC(_kern_redwood, OID_AUTO, camera_rear_retain, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, cam_s20_rear_retain_sysctl, "I", "Rear main warm timeout: 0 all off (default); 1 Samsung retention (VDDIO kept)");
+    0, 0, cam_s20_rear_retain_sysctl, "I", "Rear main warm timeout: 1 Samsung retention, VDDIO kept (default); 0 all off");
 int redwood_camera_s20_turn;    /* kern.redwood.camera_turn: libredwood-media turns the front camera's pictures (bit 0) */
 SYSCTL_INT(_kern_redwood, OID_AUTO, camera_turn, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &redwood_camera_s20_turn, 0, "");
 SYSCTL_PROC(_kern_redwood, OID_AUTO, camera_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
