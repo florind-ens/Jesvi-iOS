@@ -567,6 +567,24 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       }
    }
    NIR_PASS(_, nir, nir_lower_system_values);
+   /*
+    * Metal puts [[position]] at the pixel CENTRE, (x + 0.5, y + 0.5), and the frontend says
+    * so (pixel_center_integer = false, air_to_nir.c). A Mali from Bifrost on gives the
+    * fragment its pixel's integer coordinate and Panfrost says so in its caps
+    * (fs_coord_pixel_center_integer, pan_screen.c): Mesa's GL adds the half itself
+    * (nir_lower_wpos_ytransform), and nothing here did, so every position on the S20 read
+    * x.0 where an M4 reads x.5 (~/s20-probes/r540/pos.m, 13 December). read(uint2(pos))
+    * never showed it; a screen-space coordinate sampled linearly came out half a texel up
+    * and to the left. nir_lower_wpos_center adds the pixel centre, or the sample's position
+    * under per-sample shading -- what panvk runs for the same hardware; Panfrost's backend
+    * lowers the load_sample_pos_or_center it emits (pan_lower_sample_pos). Only for a screen
+    * that takes the position as the intrinsic: the varying form above is the rasterizer's
+    * own and already at the centre.
+    */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && screen->caps.fs_position_is_sysval &&
+       !nir->info.fs.pixel_center_integer && screen->caps.fs_coord_pixel_center_integer &&
+       !screen->caps.fs_coord_pixel_center_half_integer)
+      NIR_PASS(_, nir, nir_lower_wpos_center);
    /* An options struct of all-false and not NULL, which are not the same thing here and
     * the difference is a trap. nir_lower_system_values *introduces*
     * load_base_workgroup_id when it lowers SYSTEM_VALUE_WORKGROUP_ID, and the only
