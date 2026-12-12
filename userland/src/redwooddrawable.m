@@ -427,6 +427,11 @@ static const struct rwd_format rwd_formats[] = {
 	 * lines when Metal was on in MobileSlideShow, 12 December). */
 	{  13, 0, 1, 0, "MTLPixelFormatR8Uint" },
 	{ 123, 0, 16, 0, "MTLPixelFormatRGBA32Uint" },
+	/* the same rule, for the two-byte formats Photos lays over the chroma plane of a 4:2:0
+	 * surface (Cb | Cr << 8 as one R16, or Cb, Cr as RG8Uint; measured on the M4, planes.m) */
+	{  20, 0, 2, 0, "MTLPixelFormatR16Unorm" },
+	{  23, 0, 2, 0, "MTLPixelFormatR16Uint" },
+	{  33, 0, 2, 0, "MTLPixelFormatRG8Uint" },
 	/* two planes, 4:2:0, full and video range: the luma plane's one byte a pixel is what is
 	 * checked here; the chroma plane is the kernel's to describe (planeOffset/planeRowBytes) */
 	{ 500, '420f', 1, 0, "MTLPixelFormatYCBCR8_420_2P" },
@@ -647,20 +652,16 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	if (rwd_surface_describe(connection, id, &surface, why, why_size) != 0) {
 		return NULL;
 	}
-	/* One plane of a two-plane 4:2:0 surface as a single-plane texture: the luma plane is
-	 * R8Unorm (or R16 for the 10-bit kinds, not served), the chroma plane RG8Unorm at half
-	 * the size. Imported in place at the plane's own offset and row length. */
+	/* One plane of a two-plane 4:2:0 surface as a single-plane texture: the luma plane in any
+	 * one-byte format (R8Unorm, R8Uint), the chroma plane at half the size in any two-byte one
+	 * (RG8Unorm, RG8Uint, R16Unorm, R16Uint) -- Apple's GPU reads the plane's bytes as the format
+	 * says, whichever it is (an M4, ~/s20-probes/yuv/planes.m). Imported in place at the plane's
+	 * own offset and row length. Photos reads its thumbnails' planes as R8Uint and R16Uint. */
 	if (surface.planes == 2 && (surface.pixelFormat == '420f' || surface.pixelFormat == '420v') &&
-	    (want->pixel_format == 10 || want->pixel_format == 30)) {
+	    bytes_per_pixel == (plane ? 2u : 1u)) {
 		unsigned pw = plane ? (surface.width + 1) / 2 : surface.width;
 		unsigned ph = plane ? (surface.height + 1) / 2 : surface.height;
 		unsigned bpp = plane ? 2 : 1;
-		if ((plane == 0) != (want->pixel_format == 10)) {
-			rwd_say(why, why_size, "plane %lu of surface %u ('420%c') asked for as Metal format "
-			    "%u; plane 0 is R8Unorm (10), plane 1 RG8Unorm (30)", plane, id,
-			    (char)surface.pixelFormat, want->pixel_format);
-			return NULL;
-		}
 		if (surface.planeRowBytes[plane] == 0) {
 			rwd_say(why, why_size, "surface %u has two planes and the kernel did not describe "
 			    "plane %lu's offset and row length", id, plane);
