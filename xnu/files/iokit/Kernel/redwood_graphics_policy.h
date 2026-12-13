@@ -11,7 +11,7 @@ static inline bool rw_graphics_legacy_process(const char *name)
     if (!name) return false;
     const char *const legacy[]={"backboardd","SpringBoard","mediaserverd",
         "PosterBoard","CollectionsPoster","CollectionsPost","WeatherPoster",
-        "SBRendererService","SBRendererServic", "MobileSlideShow"};
+        "SBRendererService","SBRendererServic"};
     for(unsigned i=0;i<sizeof legacy/sizeof *legacy;i++)
         if(!__builtin_strcmp(name,legacy[i]))return true;
     return false;
