@@ -248,6 +248,41 @@ struct image {
 	GLsizei width, height;
 };
 
+/*
+ * What the library has been told, kept here (see "the state kept here" below): each part with a bit in `known`
+ * that says it is (sh_init() asks the library for all of it once; a part not known is asked for when wanted).
+ */
+#define SH_UNITS        32              /* texture units kept */
+#define SH_ATTRIBS      32              /* vertex arrays kept */
+#define SH_FRAMEBUFFERS 256             /* framebuffers whose colour attachment is kept, by name modulo this */
+#define SH_TEXTURES     8192            /* textures whose size is kept, by name (higher names are asked for) */
+enum {
+	SH_BLEND = 1 << 0, SH_SCISSOR = 1 << 1, SH_SCISSOR_BOX = 1 << 2, SH_VIEWPORT = 1 << 3, SH_CLEAR = 1 << 4,
+	SH_BLEND_FUNC = 1 << 5, SH_UNPACK_ROW = 1 << 6, SH_UNPACK_ALIGN = 1 << 7, SH_ACTIVE = 1 << 8, SH_VAO = 1 << 9,
+	SH_DRAW_FB = 1 << 10, SH_READ_FB = 1 << 11,
+};
+struct shadow {
+	unsigned known;                 /* SH_...: which of the following are known */
+	bool blend, scissor;
+	GLint scissor_box[4], viewport[4];
+	GLfloat clear[4];
+	GLint blend_func[4];            /* source and destination of colour, then of opacity */
+	GLint unpack_row, unpack_align;
+	unsigned active;                /* the texture unit (0 for GL_TEXTURE0) */
+	uint32_t units_known;           /* ... of tex2d[], a bit each */
+	GLuint tex2d[SH_UNITS];         /* the 2D texture bound to each unit */
+	GLuint vao;                     /* the vertex array object bound: only the default one's (0) arrays are kept */
+	uint32_t attribs, attribs_known;        /* the default one's arrays that are enabled, and which of those bits are known */
+	GLuint draw_fb, read_fb;
+	struct {
+		GLuint name;            /* (0: nothing kept here) */
+		GLuint colour;          /* the texture that is its colour attachment (0: none, or not a texture) */
+	} fb[SH_FRAMEBUFFERS];
+	struct {
+		GLsizei width, height;  /* of level 0 (0 x 0: not known) */
+	} *tex;                         /* [SH_TEXTURES] */
+};
+
 struct eagl {
 	void *table[SLOTS];             /* [0] is the context itself: what every entry gets as its first argument */
 	id object;                      /* the EAGLContext */
@@ -321,6 +356,7 @@ struct eagl {
 	const char *sources[256];       /* the text of the shaders being made, by name (modulo this) */
 	bool fragment[256];             /* ... and which of the two kinds each is */
 	unsigned plain_said;
+	struct shadow sh;               /* what the library has been told (the state kept here) */
 };
 
 static unsigned trace_first, trace_last;        /* the frames whose calls are written down */
@@ -345,6 +381,933 @@ static struct eagl *contexts[8];
 static uint32_t slot_calls[SLOTS];
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
+
+/* ---- the state kept here ------------------------------------------------------------------------ */
+/*
+ * This file asks the library for state as it goes: the scissor box and the clear colour at every
+ * glClear and at every clear it puts off, which vertex arrays are on at every draw it makes with a
+ * program of its own, the colour attachment at every glBindFramebuffer, the size of a texture, the
+ * blending to put back. Each question is cheap by itself; but with Mesa's glthread (the driver's
+ * work on a thread of its own) each one stops the drawing thread until the driver thread has caught
+ * up -- some 170 a frame in Control Center (2026-12-10), which took away all that glthread gives.
+ * So what is asked for is kept here as it is set: every call that changes it, CoreAnimation's
+ * through the table and this file's own, goes through the sh_ functions below (the macros after them
+ * put the library's names there), and the questions are answered from what is kept. What is not
+ * kept is asked of the library, as before.
+ *
+ * A copy is wrong wherever the library changes state by itself, or a change goes past it. So the
+ * copy is compared with the library's answers at the end of a frame -- each of the first 120 frames,
+ * then every 256th; boot-arg glshadow=check: every one -- and a difference is written down and ends
+ * its use: from then on every question goes to the library again. Boot-arg glshadow=0: not used.
+ */
+static int sh_on = 1;                   /* boot-arg glshadow=0: 0 */
+static int sh_check_every;              /* boot-arg glshadow=check: 1 */
+static unsigned long sh_answered, sh_asked;     /* questions answered here, and asked of the library */
+
+#define SH_GL_BLEND                     0x0be2
+#define SH_GL_SCISSOR_TEST              0x0c11
+#define SH_GL_SCISSOR_BOX               0x0c10
+#define SH_GL_VIEWPORT                  0x0ba2
+#define SH_GL_COLOR_CLEAR_VALUE         0x0c22
+#define SH_GL_BLEND_SRC_RGB             0x80c9
+#define SH_GL_BLEND_DST_RGB             0x80c8
+#define SH_GL_BLEND_SRC_ALPHA           0x80cb
+#define SH_GL_BLEND_DST_ALPHA           0x80ca
+#define SH_GL_UNPACK_ROW_LENGTH         0x0cf2
+#define SH_GL_UNPACK_ALIGNMENT          0x0cf5
+#define SH_GL_ACTIVE_TEXTURE            0x84e0
+#define SH_GL_TEXTURE0                  0x84c0
+#define SH_GL_TEXTURE_2D                0x0de1
+#define SH_GL_TEXTURE_BINDING_2D        0x8069
+#define SH_GL_VERTEX_ARRAY_BINDING      0x85b5
+#define SH_GL_VERTEX_ATTRIB_ARRAY_ENABLED 0x8622
+#define SH_GL_TEXTURE_WIDTH             0x1000
+#define SH_GL_TEXTURE_HEIGHT            0x1001
+#define SH_GL_READ_FRAMEBUFFER          0x8ca8
+#define SH_GL_DRAW_FRAMEBUFFER          0x8ca9
+#define SH_GL_FRAMEBUFFER               0x8d40
+#define SH_GL_DRAW_FRAMEBUFFER_BINDING  0x8ca6
+#define SH_GL_READ_FRAMEBUFFER_BINDING  0x8caa
+#define SH_GL_COLOR_ATTACHMENT0         0x8ce0
+#define SH_GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8cd0
+#define SH_GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8cd1
+#define SH_GL_TEXTURE                   0x1702
+#define SH_GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS 0x8b4d
+#define SH_GL_MAX_VERTEX_ATTRIBS        0x8869
+#define SH_ALL_KNOWN    (SH_BLEND | SH_SCISSOR | SH_SCISSOR_BOX | SH_VIEWPORT | SH_CLEAR | SH_BLEND_FUNC | SH_UNPACK_ROW | \
+                         SH_UNPACK_ALIGN | SH_ACTIVE | SH_VAO | SH_DRAW_FB | SH_READ_FB)
+
+/* What is kept of the context this thread draws with, to be asked; NULL: nothing (ask the library). */
+static struct shadow *
+sh_to_ask(void)
+{
+	return sh_on && current != NULL ? &current->sh : NULL;
+}
+
+/* ... to be changed. A change with no context of ours current cannot be followed: the copy is given up. */
+static struct shadow *
+sh_to_change(const char *what)
+{
+	if (!sh_on) {
+		return NULL;
+	}
+	if (current == NULL) {
+		sh_on = 0;
+		say("redwood-gl: %s with no context of ours current: the state kept here is no longer used\n", what);
+		return NULL;
+	}
+	return &current->sh;
+}
+
+/* The unit's 2D texture, if it is known which one it is (0 for none). */
+static bool
+sh_bound(const struct shadow *s, GLuint *texture)
+{
+	if (!(s->known & SH_ACTIVE) || s->active >= SH_UNITS || !(s->units_known & (1u << s->active))) {
+		return false;
+	}
+	*texture = s->tex2d[s->active];
+	return true;
+}
+
+/* A new size for the bound 2D texture's level 0 (0 x 0: not known); if which texture that is is not known, none is. */
+static void
+sh_texture_size(struct shadow *s, GLsizei width, GLsizei height)
+{
+	GLuint texture;
+
+	if (s == NULL || s->tex == NULL) {
+		return;
+	}
+	if (!sh_bound(s, &texture)) {
+		memset(s->tex, 0, SH_TEXTURES * sizeof(*s->tex));
+	} else if (texture != 0 && texture < SH_TEXTURES) {
+		s->tex[texture].width = width;
+		s->tex[texture].height = height;
+	}
+}
+
+/* All of it, asked of the library once: when the context is made, before CoreAnimation has it. */
+static void
+sh_init(struct eagl *e)
+{
+	struct shadow *s = &e->sh;
+	GLint value = 0, units = 0, attribs = 0;
+
+	s->blend = glIsEnabled(SH_GL_BLEND) != 0;
+	s->scissor = glIsEnabled(SH_GL_SCISSOR_TEST) != 0;
+	glGetIntegerv(SH_GL_SCISSOR_BOX, s->scissor_box);
+	glGetIntegerv(SH_GL_VIEWPORT, s->viewport);
+	glGetFloatv(SH_GL_COLOR_CLEAR_VALUE, s->clear);
+	glGetIntegerv(SH_GL_BLEND_SRC_RGB, &s->blend_func[0]);
+	glGetIntegerv(SH_GL_BLEND_DST_RGB, &s->blend_func[1]);
+	glGetIntegerv(SH_GL_BLEND_SRC_ALPHA, &s->blend_func[2]);
+	glGetIntegerv(SH_GL_BLEND_DST_ALPHA, &s->blend_func[3]);
+	glGetIntegerv(SH_GL_UNPACK_ROW_LENGTH, &s->unpack_row);
+	glGetIntegerv(SH_GL_UNPACK_ALIGNMENT, &s->unpack_align);
+	glGetIntegerv(SH_GL_ACTIVE_TEXTURE, &value);
+	s->active = (unsigned)value - SH_GL_TEXTURE0;
+	glGetIntegerv(SH_GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &units);
+	for (unsigned u = 0; u < SH_UNITS && (GLint)u < units; u++) {
+		glActiveTexture(SH_GL_TEXTURE0 + u);
+		glGetIntegerv(SH_GL_TEXTURE_BINDING_2D, &value);
+		s->tex2d[u] = (GLuint)value;
+		s->units_known |= 1u << u;
+	}
+	glActiveTexture(SH_GL_TEXTURE0 + s->active);
+	glGetIntegerv(SH_GL_VERTEX_ARRAY_BINDING, &value);
+	s->vao = (GLuint)value;
+	glGetIntegerv(SH_GL_MAX_VERTEX_ATTRIBS, &attribs);
+	for (unsigned i = 0; s->vao == 0 && i < SH_ATTRIBS && (GLint)i < attribs; i++) {
+		glGetVertexAttribiv(i, SH_GL_VERTEX_ATTRIB_ARRAY_ENABLED, &value);
+		s->attribs |= value ? 1u << i : 0;
+		s->attribs_known |= 1u << i;
+	}
+	glGetIntegerv(SH_GL_DRAW_FRAMEBUFFER_BINDING, &value);
+	s->draw_fb = (GLuint)value;
+	glGetIntegerv(SH_GL_READ_FRAMEBUFFER_BINDING, &value);
+	s->read_fb = (GLuint)value;
+	s->tex = calloc(SH_TEXTURES, sizeof(*s->tex));
+	s->known = SH_ALL_KNOWN;
+	(void)glGetError();     /* (a unit or array past what the library has is not an error of CoreAnimation's) */
+}
+
+/* ... the questions */
+
+static GLboolean
+sh_glIsEnabled(GLenum cap)
+{
+	struct shadow *s = sh_to_ask();
+
+	if (s != NULL && cap == SH_GL_BLEND && (s->known & SH_BLEND)) {
+		sh_answered++;
+		return s->blend;
+	}
+	if (s != NULL && cap == SH_GL_SCISSOR_TEST && (s->known & SH_SCISSOR)) {
+		sh_answered++;
+		return s->scissor;
+	}
+	sh_asked++;
+	return glIsEnabled(cap);
+}
+
+static void
+sh_glGetIntegerv(GLenum name, GLint *values)
+{
+	struct shadow *s = sh_to_ask();
+	const GLint *four = NULL;
+	GLint one;
+	GLuint texture;
+
+	if (s == NULL) {
+		sh_asked++;
+		glGetIntegerv(name, values);
+		return;
+	}
+	switch (name) {
+	case SH_GL_SCISSOR_BOX:
+		four = s->known & SH_SCISSOR_BOX ? s->scissor_box : NULL;
+		break;
+	case SH_GL_VIEWPORT:
+		four = s->known & SH_VIEWPORT ? s->viewport : NULL;
+		break;
+	case SH_GL_BLEND_SRC_RGB:
+	case SH_GL_BLEND_DST_RGB:
+	case SH_GL_BLEND_SRC_ALPHA:
+	case SH_GL_BLEND_DST_ALPHA:
+		if (s->known & SH_BLEND_FUNC) {
+			values[0] = s->blend_func[name == SH_GL_BLEND_SRC_RGB ? 0 : name == SH_GL_BLEND_DST_RGB ? 1 :
+			    name == SH_GL_BLEND_SRC_ALPHA ? 2 : 3];
+			sh_answered++;
+			return;
+		}
+		break;
+	case SH_GL_UNPACK_ROW_LENGTH:
+	case SH_GL_UNPACK_ALIGNMENT:
+		if (s->known & (name == SH_GL_UNPACK_ROW_LENGTH ? SH_UNPACK_ROW : SH_UNPACK_ALIGN)) {
+			values[0] = name == SH_GL_UNPACK_ROW_LENGTH ? s->unpack_row : s->unpack_align;
+			sh_answered++;
+			return;
+		}
+		break;
+	case SH_GL_ACTIVE_TEXTURE:
+		if (s->known & SH_ACTIVE) {
+			values[0] = (GLint)(SH_GL_TEXTURE0 + s->active);
+			sh_answered++;
+			return;
+		}
+		break;
+	case SH_GL_TEXTURE_BINDING_2D:
+		if (sh_bound(s, &texture)) {
+			values[0] = (GLint)texture;
+			sh_answered++;
+			return;
+		}
+		break;
+	case SH_GL_VERTEX_ARRAY_BINDING:
+	case SH_GL_DRAW_FRAMEBUFFER_BINDING:
+	case SH_GL_READ_FRAMEBUFFER_BINDING:
+		if (s->known & (name == SH_GL_VERTEX_ARRAY_BINDING ? SH_VAO : name == SH_GL_DRAW_FRAMEBUFFER_BINDING ? SH_DRAW_FB :
+		    SH_READ_FB)) {
+			one = (GLint)(name == SH_GL_VERTEX_ARRAY_BINDING ? s->vao : name == SH_GL_DRAW_FRAMEBUFFER_BINDING ? s->draw_fb :
+			    s->read_fb);
+			values[0] = one;
+			sh_answered++;
+			return;
+		}
+		break;
+	}
+	if (four != NULL) {
+		memcpy(values, four, 4 * sizeof(GLint));
+		sh_answered++;
+		return;
+	}
+	sh_asked++;
+	glGetIntegerv(name, values);
+}
+
+static void
+sh_glGetFloatv(GLenum name, GLfloat *values)
+{
+	struct shadow *s = sh_to_ask();
+
+	if (s != NULL && name == SH_GL_COLOR_CLEAR_VALUE && (s->known & SH_CLEAR)) {
+		memcpy(values, s->clear, sizeof(s->clear));
+		sh_answered++;
+		return;
+	}
+	sh_asked++;
+	glGetFloatv(name, values);
+}
+
+static void
+sh_glGetVertexAttribiv(GLuint index, GLenum name, GLint *values)
+{
+	struct shadow *s = sh_to_ask();
+	bool keepable = s != NULL && name == SH_GL_VERTEX_ATTRIB_ARRAY_ENABLED && (s->known & SH_VAO) && s->vao == 0 &&
+	    index < SH_ATTRIBS;
+
+	if (keepable && (s->attribs_known & (1u << index))) {
+		values[0] = (s->attribs >> index) & 1;
+		sh_answered++;
+		return;
+	}
+	sh_asked++;
+	glGetVertexAttribiv(index, name, values);
+	if (keepable) {
+		s->attribs = (s->attribs & ~(1u << index)) | (values[0] ? 1u << index : 0);
+		s->attribs_known |= 1u << index;
+	}
+}
+
+static void
+sh_glGetTexLevelParameteriv(GLenum target, GLint level, GLenum name, GLint *values)
+{
+	struct shadow *s = sh_to_ask();
+	GLuint texture = 0;
+	GLint width = 0, height = 0;
+
+	if (s == NULL || s->tex == NULL || target != SH_GL_TEXTURE_2D || level != 0 ||
+	    (name != SH_GL_TEXTURE_WIDTH && name != SH_GL_TEXTURE_HEIGHT) || !sh_bound(s, &texture) || texture == 0 ||
+	    texture >= SH_TEXTURES) {
+		sh_asked++;
+		glGetTexLevelParameteriv(target, level, name, values);
+		return;
+	}
+	if (s->tex[texture].width != 0 || s->tex[texture].height != 0) {
+		values[0] = name == SH_GL_TEXTURE_WIDTH ? s->tex[texture].width : s->tex[texture].height;
+		sh_answered++;
+		return;
+	}
+	sh_asked += 2;
+	glGetTexLevelParameteriv(target, 0, SH_GL_TEXTURE_WIDTH, &width);
+	glGetTexLevelParameteriv(target, 0, SH_GL_TEXTURE_HEIGHT, &height);
+	s->tex[texture].width = width;
+	s->tex[texture].height = height;
+	values[0] = name == SH_GL_TEXTURE_WIDTH ? width : height;
+}
+
+/* The colour attachment of a framebuffer, if it is kept (my_glBindFramebuffer()). */
+static bool
+sh_fb_colour(struct eagl *e, GLuint framebuffer, GLuint *colour)
+{
+	if (!sh_on || framebuffer == 0 || e->sh.fb[framebuffer % SH_FRAMEBUFFERS].name != framebuffer) {
+		return false;
+	}
+	*colour = e->sh.fb[framebuffer % SH_FRAMEBUFFERS].colour;
+	sh_answered++;
+	return true;
+}
+
+static void
+sh_fb_keep(struct eagl *e, GLuint framebuffer, GLuint colour)
+{
+	if (sh_on && framebuffer != 0) {
+		e->sh.fb[framebuffer % SH_FRAMEBUFFERS].name = framebuffer;
+		e->sh.fb[framebuffer % SH_FRAMEBUFFERS].colour = colour;
+	}
+}
+
+/* ... the changes */
+
+static void
+sh_able(GLenum cap, bool on)
+{
+	struct shadow *s = sh_to_change(on ? "glEnable" : "glDisable");
+
+	if (on) {
+		glEnable(cap);
+	} else {
+		glDisable(cap);
+	}
+	if (s != NULL && cap == SH_GL_BLEND) {
+		s->blend = on;
+		s->known |= SH_BLEND;
+	} else if (s != NULL && cap == SH_GL_SCISSOR_TEST) {
+		s->scissor = on;
+		s->known |= SH_SCISSOR;
+	}
+}
+
+static void
+sh_glEnable(GLenum cap)
+{
+	sh_able(cap, true);
+}
+
+static void
+sh_glDisable(GLenum cap)
+{
+	sh_able(cap, false);
+}
+
+static void
+sh_glScissor(GLint x, GLint y, GLsizei width, GLsizei height)
+{
+	struct shadow *s = sh_to_change("glScissor");
+
+	glScissor(x, y, width, height);
+	if (s != NULL) {
+		s->scissor_box[0] = x;
+		s->scissor_box[1] = y;
+		s->scissor_box[2] = width;
+		s->scissor_box[3] = height;
+		s->known |= SH_SCISSOR_BOX;
+	}
+}
+
+static void
+sh_glViewport(GLint x, GLint y, GLsizei width, GLsizei height)
+{
+	struct shadow *s = sh_to_change("glViewport");
+
+	glViewport(x, y, width, height);
+	if (s != NULL) {
+		s->viewport[0] = x;
+		s->viewport[1] = y;
+		s->viewport[2] = width;
+		s->viewport[3] = height;
+		s->known |= SH_VIEWPORT;
+	}
+}
+
+static void
+sh_glClearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
+{
+	struct shadow *s = sh_to_change("glClearColor");
+
+	glClearColor(red, green, blue, alpha);
+	if (s != NULL) {
+		s->clear[0] = red;
+		s->clear[1] = green;
+		s->clear[2] = blue;
+		s->clear[3] = alpha;
+		s->known |= SH_CLEAR;
+	}
+}
+
+static void
+sh_glClearColorx(GLfixed red, GLfixed green, GLfixed blue, GLfixed alpha)
+{
+	struct shadow *s = sh_to_change("glClearColorx");
+
+	glClearColorx(red, green, blue, alpha);
+	if (s != NULL) {
+		s->known &= ~(unsigned)SH_CLEAR;
+	}
+}
+
+static void
+sh_glBlendFuncSeparate(GLenum source, GLenum destination, GLenum source_alpha, GLenum destination_alpha)
+{
+	struct shadow *s = sh_to_change("glBlendFuncSeparate");
+
+	glBlendFuncSeparate(source, destination, source_alpha, destination_alpha);
+	if (s != NULL) {
+		s->blend_func[0] = (GLint)source;
+		s->blend_func[1] = (GLint)destination;
+		s->blend_func[2] = (GLint)source_alpha;
+		s->blend_func[3] = (GLint)destination_alpha;
+		s->known |= SH_BLEND_FUNC;
+	}
+}
+
+static void
+sh_glBlendFunc(GLenum source, GLenum destination)
+{
+	struct shadow *s = sh_to_change("glBlendFunc");
+
+	glBlendFunc(source, destination);
+	if (s != NULL) {
+		s->blend_func[0] = s->blend_func[2] = (GLint)source;
+		s->blend_func[1] = s->blend_func[3] = (GLint)destination;
+		s->known |= SH_BLEND_FUNC;
+	}
+}
+
+static void
+sh_glPixelStorei(GLenum name, GLint value)
+{
+	struct shadow *s = sh_to_change("glPixelStorei");
+
+	glPixelStorei(name, value);
+	if (s != NULL && name == SH_GL_UNPACK_ROW_LENGTH) {
+		s->unpack_row = value;
+		s->known |= SH_UNPACK_ROW;
+	} else if (s != NULL && name == SH_GL_UNPACK_ALIGNMENT) {
+		s->unpack_align = value;
+		s->known |= SH_UNPACK_ALIGN;
+	}
+}
+
+static void
+sh_glActiveTexture(GLenum unit)
+{
+	struct shadow *s = sh_to_change("glActiveTexture");
+
+	glActiveTexture(unit);
+	if (s != NULL) {
+		s->active = unit - SH_GL_TEXTURE0;
+		s->known |= SH_ACTIVE;
+	}
+}
+
+static void
+sh_glBindTexture(GLenum target, GLuint texture)
+{
+	struct shadow *s = sh_to_change("glBindTexture");
+
+	glBindTexture(target, texture);
+	if (s == NULL || target != SH_GL_TEXTURE_2D) {
+		return;
+	}
+	if (!(s->known & SH_ACTIVE)) {
+		s->units_known = 0;             /* (which unit it was is not known) */
+	} else if (s->active < SH_UNITS) {
+		s->tex2d[s->active] = texture;
+		s->units_known |= 1u << s->active;
+	}
+}
+
+static void
+sh_glDeleteTextures(GLsizei n, const GLuint *textures)
+{
+	struct shadow *s = sh_to_change("glDeleteTextures");
+
+	glDeleteTextures(n, textures);
+	for (GLsizei i = 0; s != NULL && i < n; i++) {
+		GLuint texture = textures[i];
+
+		if (texture == 0) {
+			continue;
+		}
+		if (s->tex != NULL && texture < SH_TEXTURES) {
+			s->tex[texture].width = s->tex[texture].height = 0;
+		}
+		for (unsigned u = 0; u < SH_UNITS; u++) {
+			if (s->tex2d[u] == texture) {
+				s->tex2d[u] = 0;        /* (a texture that is deleted is unbound from every unit) */
+			}
+		}
+		/* ... and taken off the framebuffers that are bound (not off others) */
+		for (unsigned k = 0; k < 2; k++) {
+			GLuint framebuffer = k == 0 ? s->draw_fb : s->read_fb;
+
+			if (!(s->known & (k == 0 ? SH_DRAW_FB : SH_READ_FB))) {
+				memset(s->fb, 0, sizeof(s->fb));
+			} else if (framebuffer != 0 && s->fb[framebuffer % SH_FRAMEBUFFERS].name == framebuffer &&
+			    s->fb[framebuffer % SH_FRAMEBUFFERS].colour == texture) {
+				s->fb[framebuffer % SH_FRAMEBUFFERS].colour = 0;
+			}
+		}
+	}
+}
+
+static void
+sh_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei width, GLsizei height, GLint border, GLenum format,
+    GLenum type, const void *pixels)
+{
+	struct shadow *s = sh_to_change("glTexImage2D");
+
+	glTexImage2D(target, level, internal, width, height, border, format, type, pixels);
+	if (target == SH_GL_TEXTURE_2D && level == 0) {
+		sh_texture_size(s, width, height);
+	}
+}
+
+static void
+sh_glCompressedTexImage2D(GLenum target, GLint level, GLenum internal, GLsizei width, GLsizei height, GLint border,
+    GLsizei size, const void *data)
+{
+	struct shadow *s = sh_to_change("glCompressedTexImage2D");
+
+	glCompressedTexImage2D(target, level, internal, width, height, border, size, data);
+	if (target == SH_GL_TEXTURE_2D && level == 0) {
+		sh_texture_size(s, width, height);
+	}
+}
+
+static void
+sh_glTexStorage2D(GLenum target, GLsizei levels, GLenum internal, GLsizei width, GLsizei height)
+{
+	struct shadow *s = sh_to_change("glTexStorage2D");
+
+	glTexStorage2D(target, levels, internal, width, height);
+	if (target == SH_GL_TEXTURE_2D) {
+		sh_texture_size(s, width, height);
+	}
+}
+
+static void
+sh_glCopyTexImage2D(GLenum target, GLint level, GLenum internal, GLint x, GLint y, GLsizei width, GLsizei height,
+    GLint border)
+{
+	struct shadow *s = sh_to_change("glCopyTexImage2D");
+
+	glCopyTexImage2D(target, level, internal, x, y, width, height, border);
+	if (target == SH_GL_TEXTURE_2D && level == 0) {
+		sh_texture_size(s, width, height);
+	}
+}
+
+/* (the bound texture becomes an IOSurface's memory: its size is asked for when it is wanted) */
+static int
+sh_surface_texture(struct redwood_gl *gl, uint32_t surface)
+{
+	int done = redwood_gl_surface_texture(gl, surface);
+
+	sh_texture_size(sh_to_change("redwood_gl_surface_texture"), 0, 0);
+	return done;
+}
+
+static void
+sh_glBindVertexArray(GLuint array)
+{
+	struct shadow *s = sh_to_change("glBindVertexArray");
+
+	glBindVertexArray(array);
+	if (s != NULL) {
+		s->vao = array;
+		s->known |= SH_VAO;
+	}
+}
+
+static void
+sh_glDeleteVertexArrays(GLsizei n, const GLuint *arrays)
+{
+	struct shadow *s = sh_to_change("glDeleteVertexArrays");
+
+	glDeleteVertexArrays(n, arrays);
+	for (GLsizei i = 0; s != NULL && i < n; i++) {
+		if (arrays[i] != 0 && arrays[i] == s->vao) {
+			s->vao = 0;             /* (the one bound, deleted: the default one is bound) */
+		}
+	}
+}
+
+static void
+sh_attrib(GLuint index, bool on)
+{
+	struct shadow *s = sh_to_change(on ? "glEnableVertexAttribArray" : "glDisableVertexAttribArray");
+
+	if (on) {
+		glEnableVertexAttribArray(index);
+	} else {
+		glDisableVertexAttribArray(index);
+	}
+	if (s == NULL || index >= SH_ATTRIBS) {
+		return;
+	}
+	if (!(s->known & SH_VAO)) {
+		s->attribs_known = 0;           /* (whose array it was is not known) */
+	} else if (s->vao == 0) {
+		s->attribs = (s->attribs & ~(1u << index)) | (on ? 1u << index : 0);
+		s->attribs_known |= 1u << index;
+	}
+}
+
+static void
+sh_glEnableVertexAttribArray(GLuint index)
+{
+	sh_attrib(index, true);
+}
+
+static void
+sh_glDisableVertexAttribArray(GLuint index)
+{
+	sh_attrib(index, false);
+}
+
+static void
+sh_glBindFramebuffer(GLenum target, GLuint framebuffer)
+{
+	struct shadow *s = sh_to_change("glBindFramebuffer");
+
+	glBindFramebuffer(target, framebuffer);
+	if (s != NULL && target != SH_GL_READ_FRAMEBUFFER) {
+		s->draw_fb = framebuffer;
+		s->known |= SH_DRAW_FB;
+	}
+	if (s != NULL && target != SH_GL_DRAW_FRAMEBUFFER) {
+		s->read_fb = framebuffer;
+		s->known |= SH_READ_FB;
+	}
+}
+
+/* A colour attachment made (texture 0 for none, or not a texture): kept for the framebuffer bound to `target`. */
+static void
+sh_attached(struct shadow *s, GLenum target, GLenum attachment, GLuint texture)
+{
+	unsigned need = target == SH_GL_READ_FRAMEBUFFER ? SH_READ_FB : SH_DRAW_FB;
+	GLuint framebuffer = target == SH_GL_READ_FRAMEBUFFER ? s->read_fb : s->draw_fb;
+
+	if (attachment != SH_GL_COLOR_ATTACHMENT0) {
+		return;
+	}
+	if (!(s->known & need)) {
+		memset(s->fb, 0, sizeof(s->fb));
+	} else if (framebuffer != 0) {
+		s->fb[framebuffer % SH_FRAMEBUFFERS].name = framebuffer;
+		s->fb[framebuffer % SH_FRAMEBUFFERS].colour = texture;
+	}
+}
+
+static void
+sh_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum to, GLuint texture, GLint level)
+{
+	struct shadow *s = sh_to_change("glFramebufferTexture2D");
+
+	glFramebufferTexture2D(target, attachment, to, texture, level);
+	if (s != NULL) {
+		sh_attached(s, target, attachment, texture);
+	}
+}
+
+static void
+sh_glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer)
+{
+	struct shadow *s = sh_to_change("glFramebufferTextureLayer");
+
+	glFramebufferTextureLayer(target, attachment, texture, level, layer);
+	if (s != NULL) {
+		sh_attached(s, target, attachment, texture);
+	}
+}
+
+static void
+sh_glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum to, GLuint renderbuffer)
+{
+	struct shadow *s = sh_to_change("glFramebufferRenderbuffer");
+
+	glFramebufferRenderbuffer(target, attachment, to, renderbuffer);
+	if (s != NULL) {
+		sh_attached(s, target, attachment, 0);
+	}
+}
+
+static void
+sh_glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers)
+{
+	struct shadow *s = sh_to_change("glDeleteFramebuffers");
+
+	glDeleteFramebuffers(n, framebuffers);
+	for (GLsizei i = 0; s != NULL && i < n; i++) {
+		GLuint framebuffer = framebuffers[i];
+
+		if (framebuffer == 0) {
+			continue;
+		}
+		if (s->fb[framebuffer % SH_FRAMEBUFFERS].name == framebuffer) {
+			s->fb[framebuffer % SH_FRAMEBUFFERS].name = 0;
+		}
+		if (s->draw_fb == framebuffer) {
+			s->draw_fb = 0;         /* (the one bound, deleted: none is bound) */
+		}
+		if (s->read_fb == framebuffer) {
+			s->read_fb = 0;
+		}
+	}
+}
+
+/* ... the check: the copy against the library's answers (at the end of a frame) */
+
+static void
+sh_differs(char *line, size_t *used, size_t size, const char *format, ...) __attribute__((format(printf, 4, 5)));
+static void
+sh_differs(char *line, size_t *used, size_t size, const char *format, ...)
+{
+	va_list ap;
+	int n;
+
+	if (*used >= size - 1) {
+		return;
+	}
+	va_start(ap, format);
+	n = vsnprintf(line + *used, size - *used, format, ap);
+	va_end(ap);
+	if (n > 0) {
+		*used = *used + (size_t)n < size - 1 ? *used + (size_t)n : size - 1;
+	}
+}
+
+static GLfloat
+sh_clamp(GLfloat value)
+{
+	return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+static void
+sh_verify(struct eagl *e)
+{
+	struct shadow *s = &e->sh;
+	char line[900] = "";
+	size_t used = 0;
+	GLint v[4] = { 0, 0, 0, 0 }, active = 0, kind = 0, name = 0;
+	GLfloat f[4] = { 0, 0, 0, 0 };
+
+	/* (every question below is a valid one: no error is left behind for CoreAnimation's glGetError) */
+#define SH_DIFFERS(...) sh_differs(line, &used, sizeof(line), __VA_ARGS__)
+	if ((s->known & SH_BLEND) && (glIsEnabled(SH_GL_BLEND) != 0) != s->blend) {
+		SH_DIFFERS(" blend %d (library %d)", s->blend, !s->blend);
+	}
+	if ((s->known & SH_SCISSOR) && (glIsEnabled(SH_GL_SCISSOR_TEST) != 0) != s->scissor) {
+		SH_DIFFERS(" scissor %d (library %d)", s->scissor, !s->scissor);
+	}
+	if (s->known & SH_SCISSOR_BOX) {
+		glGetIntegerv(SH_GL_SCISSOR_BOX, v);
+		if (memcmp(v, s->scissor_box, sizeof(v)) != 0) {
+			SH_DIFFERS(" scissor box %d,%d %dx%d (library %d,%d %dx%d)", s->scissor_box[0], s->scissor_box[1],
+			    s->scissor_box[2], s->scissor_box[3], v[0], v[1], v[2], v[3]);
+		}
+	}
+	if (s->known & SH_VIEWPORT) {
+		glGetIntegerv(SH_GL_VIEWPORT, v);
+		if (memcmp(v, s->viewport, sizeof(v)) != 0) {
+			SH_DIFFERS(" viewport %d,%d %dx%d (library %d,%d %dx%d)", s->viewport[0], s->viewport[1], s->viewport[2],
+			    s->viewport[3], v[0], v[1], v[2], v[3]);
+		}
+	}
+	if (s->known & SH_CLEAR) {
+		glGetFloatv(SH_GL_COLOR_CLEAR_VALUE, f);
+		for (int i = 0; i < 4; i++) {
+			GLfloat d = sh_clamp(f[i]) - sh_clamp(s->clear[i]);
+
+			if (d > 1.f / 1024 || d < -1.f / 1024) {
+				SH_DIFFERS(" clear colour %g %g %g %g (library %g %g %g %g)", (double)s->clear[0], (double)s->clear[1],
+				    (double)s->clear[2], (double)s->clear[3], (double)f[0], (double)f[1], (double)f[2], (double)f[3]);
+				break;
+			}
+		}
+	}
+	if (s->known & SH_BLEND_FUNC) {
+		glGetIntegerv(SH_GL_BLEND_SRC_RGB, &v[0]);
+		glGetIntegerv(SH_GL_BLEND_DST_RGB, &v[1]);
+		glGetIntegerv(SH_GL_BLEND_SRC_ALPHA, &v[2]);
+		glGetIntegerv(SH_GL_BLEND_DST_ALPHA, &v[3]);
+		if (memcmp(v, s->blend_func, sizeof(v)) != 0) {
+			SH_DIFFERS(" blending %#x %#x %#x %#x (library %#x %#x %#x %#x)", s->blend_func[0], s->blend_func[1],
+			    s->blend_func[2], s->blend_func[3], v[0], v[1], v[2], v[3]);
+		}
+	}
+	if (s->known & SH_UNPACK_ROW) {
+		glGetIntegerv(SH_GL_UNPACK_ROW_LENGTH, v);
+		if (v[0] != s->unpack_row) {
+			SH_DIFFERS(" unpack row %d (library %d)", s->unpack_row, v[0]);
+		}
+	}
+	if (s->known & SH_UNPACK_ALIGN) {
+		glGetIntegerv(SH_GL_UNPACK_ALIGNMENT, v);
+		if (v[0] != s->unpack_align) {
+			SH_DIFFERS(" unpack alignment %d (library %d)", s->unpack_align, v[0]);
+		}
+	}
+	glGetIntegerv(SH_GL_ACTIVE_TEXTURE, &active);
+	if ((s->known & SH_ACTIVE) && (unsigned)active - SH_GL_TEXTURE0 != s->active) {
+		SH_DIFFERS(" unit %u (library %d)", s->active, active - (GLint)SH_GL_TEXTURE0);
+	}
+	for (unsigned u = 0; u < 8; u++) {
+		GLuint texture = s->tex2d[u];
+
+		if (!(s->units_known & (1u << u))) {
+			continue;
+		}
+		glActiveTexture(SH_GL_TEXTURE0 + u);
+		glGetIntegerv(SH_GL_TEXTURE_BINDING_2D, v);
+		if ((GLuint)v[0] != texture) {
+			SH_DIFFERS(" unit %u texture %u (library %d)", u, texture, v[0]);
+		} else if (s->tex != NULL && texture != 0 && texture < SH_TEXTURES &&
+		    (s->tex[texture].width != 0 || s->tex[texture].height != 0)) {
+			glGetTexLevelParameteriv(SH_GL_TEXTURE_2D, 0, SH_GL_TEXTURE_WIDTH, &v[0]);
+			glGetTexLevelParameteriv(SH_GL_TEXTURE_2D, 0, SH_GL_TEXTURE_HEIGHT, &v[1]);
+			if (v[0] != s->tex[texture].width || v[1] != s->tex[texture].height) {
+				SH_DIFFERS(" texture %u %dx%d (library %dx%d)", texture, s->tex[texture].width, s->tex[texture].height,
+				    v[0], v[1]);
+			}
+		}
+	}
+	glActiveTexture((GLenum)active);
+	if (s->known & SH_VAO) {
+		glGetIntegerv(SH_GL_VERTEX_ARRAY_BINDING, v);
+		if ((GLuint)v[0] != s->vao) {
+			SH_DIFFERS(" vertex array object %u (library %d)", s->vao, v[0]);
+		} else if (s->vao == 0) {
+			for (unsigned i = 0; i < 8; i++) {
+				if (s->attribs_known & (1u << i)) {
+					glGetVertexAttribiv(i, SH_GL_VERTEX_ATTRIB_ARRAY_ENABLED, v);
+					if ((v[0] != 0) != ((s->attribs >> i) & 1)) {
+						SH_DIFFERS(" array %u %u (library %d)", i, (s->attribs >> i) & 1, v[0]);
+					}
+				}
+			}
+		}
+	}
+	if (s->known & SH_DRAW_FB) {
+		glGetIntegerv(SH_GL_DRAW_FRAMEBUFFER_BINDING, v);
+		if ((GLuint)v[0] != s->draw_fb) {
+			SH_DIFFERS(" framebuffer %u (library %d)", s->draw_fb, v[0]);
+		} else if (s->draw_fb != 0 && s->fb[s->draw_fb % SH_FRAMEBUFFERS].name == s->draw_fb) {
+			glGetFramebufferAttachmentParameteriv(SH_GL_DRAW_FRAMEBUFFER, SH_GL_COLOR_ATTACHMENT0,
+			    SH_GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &kind);
+			if (kind == SH_GL_TEXTURE) {
+				glGetFramebufferAttachmentParameteriv(SH_GL_DRAW_FRAMEBUFFER, SH_GL_COLOR_ATTACHMENT0,
+				    SH_GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+			}
+			if ((GLuint)name != s->fb[s->draw_fb % SH_FRAMEBUFFERS].colour) {
+				SH_DIFFERS(" framebuffer %u colour %u (library %d)", s->draw_fb, s->fb[s->draw_fb % SH_FRAMEBUFFERS].colour,
+				    name);
+			}
+		}
+	}
+	if (s->known & SH_READ_FB) {
+		glGetIntegerv(SH_GL_READ_FRAMEBUFFER_BINDING, v);
+		if ((GLuint)v[0] != s->read_fb) {
+			SH_DIFFERS(" read framebuffer %u (library %d)", s->read_fb, v[0]);
+		}
+	}
+#undef SH_DIFFERS
+	if (used != 0) {
+		sh_on = 0;
+		say("redwood-gl: frame %u: the state kept here differs from the library's:%s -- no longer used (%lu questions "
+		    "answered here, %lu asked)\n", e->frames, line, sh_answered, sh_asked);
+	}
+}
+
+/*
+ * From here on the library's names are the functions above: every call of this file's, and the
+ * entries of the table (eagl_gen.h, included below), go through them. (A name not followed by "("
+ * is the library's own: no function of the library is to be taken by its address below.)
+ */
+#define glIsEnabled(cap)                        sh_glIsEnabled(cap)
+#define glGetIntegerv(name, values)             sh_glGetIntegerv(name, values)
+#define glGetFloatv(name, values)               sh_glGetFloatv(name, values)
+#define glGetVertexAttribiv(index, name, values) sh_glGetVertexAttribiv(index, name, values)
+#define glGetTexLevelParameteriv(target, level, name, values) sh_glGetTexLevelParameteriv(target, level, name, values)
+#define glEnable(cap)                           sh_glEnable(cap)
+#define glDisable(cap)                          sh_glDisable(cap)
+#define glScissor(x, y, width, height)          sh_glScissor(x, y, width, height)
+#define glViewport(x, y, width, height)         sh_glViewport(x, y, width, height)
+#define glClearColor(r, g, b, a)                sh_glClearColor(r, g, b, a)
+#define glClearColorx(r, g, b, a)               sh_glClearColorx(r, g, b, a)
+#define glBlendFunc(source, destination)        sh_glBlendFunc(source, destination)
+#define glBlendFuncSeparate(s, d, sa, da)       sh_glBlendFuncSeparate(s, d, sa, da)
+#define glPixelStorei(name, value)              sh_glPixelStorei(name, value)
+#define glActiveTexture(unit)                   sh_glActiveTexture(unit)
+#define glBindTexture(target, texture)          sh_glBindTexture(target, texture)
+#define glDeleteTextures(n, textures)           sh_glDeleteTextures(n, textures)
+#define glTexImage2D(t, l, i, w, h, b, f, y, p) sh_glTexImage2D(t, l, i, w, h, b, f, y, p)
+#define glCompressedTexImage2D(t, l, i, w, h, b, s, d) sh_glCompressedTexImage2D(t, l, i, w, h, b, s, d)
+#define glTexStorage2D(t, l, i, w, h)           sh_glTexStorage2D(t, l, i, w, h)
+#define glCopyTexImage2D(t, l, i, x, y, w, h, b) sh_glCopyTexImage2D(t, l, i, x, y, w, h, b)
+#define redwood_gl_surface_texture(gl, surface) sh_surface_texture(gl, surface)
+#define glBindVertexArray(array)                sh_glBindVertexArray(array)
+#define glDeleteVertexArrays(n, arrays)         sh_glDeleteVertexArrays(n, arrays)
+#define glEnableVertexAttribArray(index)        sh_glEnableVertexAttribArray(index)
+#define glDisableVertexAttribArray(index)       sh_glDisableVertexAttribArray(index)
+#define glBindFramebuffer(target, framebuffer)  sh_glBindFramebuffer(target, framebuffer)
+#define glFramebufferTexture2D(t, a, to, texture, level) sh_glFramebufferTexture2D(t, a, to, texture, level)
+#define glFramebufferTextureLayer(t, a, texture, level, layer) sh_glFramebufferTextureLayer(t, a, texture, level, layer)
+#define glFramebufferRenderbuffer(t, a, to, renderbuffer) sh_glFramebufferRenderbuffer(t, a, to, renderbuffer)
+#define glDeleteFramebuffers(n, framebuffers)   sh_glDeleteFramebuffers(n, framebuffers)
 /*
  * A frame is not drawn into its surface's memory but into a texture of the library's own, and the
  * GPU copies it into the surface at the frame's end (one blit; the display's driver waits for that
@@ -1132,6 +2095,13 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
+	if (sh_on && (sh_check_every || e->frames <= 120 || (e->frames & 255) == 0)) {
+		sh_verify(e);
+	}
+	if (e->frames == 600 || e->frames == 6000) {
+		say("redwood-gl: frame %u: %lu questions answered from the state kept here, %lu asked of the library%s\n", e->frames,
+		    sh_answered, sh_asked, sh_on ? "" : " (the copy is not used)");
+	}
 	if ((e->frames & 63) == 0) {
 		/* kern.redwood.touch_lat (live), every 64 frames; boot-arg touch_lat=1 keeps it on */
 		static int boot_value = -1;
@@ -2223,8 +3193,8 @@ vblur_level(struct eagl *e, int from)
 	/* back as it was */
 	glBindTexture(GL_TEXTURE_2D, picture);
 	glUseProgram(0);
-	(blended ? glEnable : glDisable)(GL_BLEND);
-	(scissored ? glEnable : glDisable)(GL_SCISSOR_TEST);
+	sh_able(GL_BLEND, blended);
+	sh_able(GL_SCISSOR_TEST, scissored);
 	glScissor(box[0], box[1], box[2], box[3]);
 	glViewport(view[0], view[1], view[2], view[3]);
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
@@ -2250,12 +3220,12 @@ clear_now(struct eagl *e)
 	boxed = glIsEnabled(GL_SCISSOR_TEST);
 	glGetIntegerv(GL_SCISSOR_BOX, box);
 	glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
-	(e->unclear_boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
+	sh_able(GL_SCISSOR_TEST, e->unclear_boxed);
 	glScissor(e->unclear_box[0], e->unclear_box[1], e->unclear_box[2], e->unclear_box[3]);
 	glClearColor(e->unclear_colour[0], e->unclear_colour[1], e->unclear_colour[2], e->unclear_colour[3]);
 	glClear(e->unclear);
 	e->unclear = 0;
-	(boxed ? glEnable : glDisable)(GL_SCISSOR_TEST);
+	sh_able(GL_SCISSOR_TEST, boxed);
 	glScissor(box[0], box[1], box[2], box[3]);
 	glClearColor(colour[0], colour[1], colour[2], colour[3]);
 }
@@ -2739,15 +3709,15 @@ group_flatten(struct eagl *e, GLuint texture, struct group_texture *g)
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 		glVertexAttribPointer(0, e->arrays[0].size, e->arrays[0].type, 0, e->arrays[0].stride, e->arrays[0].pointer);
 		for (GLuint i = 0; i < 3; i++) {
-			(enabled[i] ? glEnableVertexAttribArray : glDisableVertexAttribArray)(i);
+			sh_attrib(i, enabled[i]);
 		}
 		glUseProgram(e->program);
-		(blending ? glEnable : glDisable)(GL_BLEND);
+		sh_able(GL_BLEND, blending);
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 	glViewport(view[0], view[1], view[2], view[3]);
 	glScissor(box[0], box[1], box[2], box[3]);
-	(scissored ? glEnable : glDisable)(GL_SCISSOR_TEST);
+	sh_able(GL_SCISSOR_TEST, scissored);
 }
 
 /* A texture's contents are made anew (an upload, a copy into it): whatever it held is gone. */
@@ -2907,7 +3877,7 @@ group_draw_end(struct eagl *e, const GLint enabled[4])
 			glDisableVertexAttribArray(i);
 		}
 	}
-	(e->group_blend ? glEnable : glDisable)(GL_BLEND);
+	sh_able(GL_BLEND, e->group_blend);
 	glBlendFuncSeparate((GLenum)e->group_blend_func[0], (GLenum)e->group_blend_func[1], (GLenum)e->group_blend_func[2],
 	    (GLenum)e->group_blend_func[3]);
 	glUseProgram(e->program);
@@ -3614,9 +4584,11 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
 	 */
 	e->framebuffer = framebuffer;
 	e->colour = 0;
-	if (framebuffer != 0) {
+	if (framebuffer != 0 && !sh_fb_colour(e, framebuffer, &e->colour)) {
 		GLint kind = 0, name = 0;
 
+		/* (kept from here on: sh_fb_keep(), and the attachments made after through sh_attached()) */
+		sh_asked++;
 		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
 		    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &kind);
 		if (kind == GL_TEXTURE) {
@@ -3624,6 +4596,7 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
 			    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
 			e->colour = (GLuint)name;
 		}
+		sh_fb_keep(e, framebuffer, e->colour);
 	}
 	EAGL_LEAVE(e, 0x1508);
 }
@@ -3918,6 +4891,7 @@ my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
 		return nil;
 	}
 	current = e;
+	sh_init(e);
 	e->object = self;
 	e->api = api;
 	e->table[0] = e;
@@ -4278,6 +5252,8 @@ install(void)
 				shown_zoom = shown_zoom < 1 ? 1 : shown_zoom;
 			}
 		}
+		sh_on = strstr(arguments, "glshadow=0") == NULL;
+		sh_check_every = strstr(arguments, "glshadow=check") != NULL;
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;

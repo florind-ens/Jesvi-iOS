@@ -1,0 +1,148 @@
+--- a/src/gallium/drivers/panfrost/pan_resource.c	2026-12-10 10:14:41
++++ b/src/gallium/drivers/panfrost/pan_resource.c	2026-12-13 14:08:51
+@@ -1232,7 +1232,9 @@
+        rsrc->image.layout.modifier != DRM_FORMAT_MOD_LINEAR)
+       return NULL;
+ 
+-   struct panfrost_transfer *transfer = rzalloc(pctx, struct panfrost_transfer);
++   /* Redwood: glthread maps its upload buffers from another thread: no child of the context then */
++   struct panfrost_transfer *transfer =
++      rzalloc((usage & PIPE_MAP_THREAD_SAFE) ? NULL : (void *)pctx, struct panfrost_transfer);
+    transfer->base.level = level;
+    transfer->base.usage = usage;
+    transfer->base.box = *box;
+--- a/src/gallium/drivers/panfrost/pan_screen.c	2026-12-10 10:14:41
++++ b/src/gallium/drivers/panfrost/pan_screen.c	2026-12-13 14:08:51
+@@ -622,6 +622,8 @@
+    caps->indep_blend_enable = true;
+    caps->indep_blend_func = true;
+    caps->generate_mipmap = true;
++   /* Redwood: glthread maps its upload buffers from its own thread (see panfrost_ptr_map) */
++   caps->map_unsynchronized_thread_safe = true;
+    caps->uma = true;
+    caps->texture_float_linear = true;
+    caps->texture_half_float_linear = true;
+--- a/src/gallium/frontends/osmesa/osmesa.c	2026-12-10 10:14:41
++++ b/src/gallium/frontends/osmesa/osmesa.c	2026-12-13 14:08:51
+@@ -81,8 +81,79 @@
+ 
+ #include "frontend/api.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <pthread.h>
++#include <sys/sysctl.h>
++#include "main/glthread.h"
++#include "util/u_queue.h"
+ 
++/*
++ * Redwood: glthread -- the driver's work on a thread of its own -- for the window server's context
++ * (backboardd), whose drawing thread is CPU-bound in Control Center and elsewhere. It pays only because
++ * libredwood-gl (userland/src/eagl.c) no longer asks the library for state as it draws: every such
++ * question makes the drawing thread wait for the driver thread (~170 a frame before, ~5 after; Control
++ * Center opening 87-93 -> 104-105 fps, 2026-12-13). Other processes are left as they were.
++ * Boot-arg glthread=0: off.
++ */
++static bool
++redwood_glthread_wanted(void)
++{
++   static int wanted = -1;
+ 
++   if (wanted < 0) {
++      char arguments[1024] = "";
++      size_t size = sizeof(arguments) - 1;
++
++      wanted = !strcmp(getprogname(), "backboardd");
++      if (wanted && sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
++          strstr(arguments, "glthread=0") != NULL)
++         wanted = 0;
++   }
++   return wanted != 0;
++}
++
++struct redwood_prio {
++   int policy;
++   struct sched_param param;
++   int error;
++};
++
++/* (runs on the driver thread: it takes the scheduling of the thread that draws) */
++static void
++redwood_glthread_prio(void *job, void *gdata, int thread_index)
++{
++   struct redwood_prio *p = job;
++
++   p->error = pthread_setschedparam(pthread_self(), p->policy, &p->param);
++}
++
++static void
++redwood_glthread_start(struct gl_context *ctx)
++{
++   struct redwood_prio prio = {0};
++   struct util_queue_fence fence;
++
++   _mesa_glthread_init(ctx);
++   if (!ctx->GLThread.enabled) {
++      fprintf(stderr, "redwood-glthread: NOT started\n");
++      return;
++   }
++   if (pthread_getschedparam(pthread_self(), &prio.policy, &prio.param) != 0) {
++      fprintf(stderr, "redwood-glthread: on (the driver thread's priority left as it is)\n");
++      return;
++   }
++   util_queue_fence_init(&fence);
++   util_queue_add_job(&ctx->GLThread.queue, &prio, &fence, redwood_glthread_prio, NULL, 0);
++   util_queue_fence_wait(&fence);
++   util_queue_fence_destroy(&fence);
++   fprintf(stderr, "redwood-glthread: on, the driver thread at policy %d priority %d (%d)\n", prio.policy,
++           prio.param.sched_priority, prio.error);
++}
++
++
++
+ extern struct pipe_screen *
+ osmesa_create_screen(void);
+ 
+@@ -145,7 +216,13 @@
+ 
+ static struct pipe_frontend_screen *global_fscreen = NULL;
+ 
++/* glthread's driver thread asks for this as it starts: there is nothing to set up for it here */
+ static void
++osmesa_st_set_background_context(struct st_context *st, struct util_queue_monitoring *queue_info)
++{
++}
++
++static void
+ destroy_st_manager(void)
+ {
+    if (global_fscreen) {
+@@ -187,6 +264,7 @@
+    if (global_fscreen) {
+       global_fscreen->screen = osmesa_create_screen();
+       global_fscreen->get_param = osmesa_st_get_param;
++      global_fscreen->set_background_context = osmesa_st_set_background_context;
+       global_fscreen->get_egl_image = osmesa_st_get_egl_image;
+       global_fscreen->validate_egl_image = osmesa_st_validate_egl_image;
+    }
+@@ -801,6 +879,9 @@
+ 
+    struct osmesa_buffer *osbuffer = osmesa->current_buffer;
+ 
++   /* (nothing of the context may be touched while the driver thread works on it) */
++   _mesa_glthread_finish(osmesa->st->ctx);
++
+    osbuffer->width = width;
+    osbuffer->height = height;
+    osbuffer->map = buffer;
+@@ -808,6 +889,9 @@
+    osmesa->type = type;
+ 
+    st_api_make_current(osmesa->st, &osbuffer->base, &osbuffer->base);
++
++   if (!osmesa->st->ctx->GLThread.enabled && redwood_glthread_wanted())
++      redwood_glthread_start(osmesa->st->ctx);
+ 
+    /* XXX: We should probably load the current color value into the buffer here
+     * to match classic swrast behavior (context's fb starts with the contents of
