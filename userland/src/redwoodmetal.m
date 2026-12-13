@@ -2862,6 +2862,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	uint32_t _copySeed;
 	BOOL _copiedOnce;
 	BOOL _biplanarRGB;         /* MTLPixelFormatRGB8_420_2P over a 4:2:0 surface: an RGBA8 copy, read-only */
+	int _biplanarMatrix;       /* 0: format 540, Y Cb Cr as they are; 1-4: format 500, RGB (rw_ycbcr_to_rgb) */
 	uint8_t *_biplanarPixels;  /* its converted pixels, kept between refreshes */
 	RedwoodMetalTexture *_parent;   /* a view: the texture whose memory it shows (retained) */
 	NSUInteger _parentLevel, _parentSlice;
@@ -2891,6 +2892,8 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 - (void)redwoodCopySurface;
 /* serve _iosurface (two planes, 4:2:0) as MTLPixelFormatRGB8_420_2P: an RGBA8 copy of it */
 - (void)redwoodCopyBiplanarRGB;
+/* format 500: convert to RGB with rw_ycbcr_to_rgb[matrix - 1] (0 = format 540, no conversion) */
+- (void)redwoodSetBiplanarMatrix:(int)matrix;
 /* a copy whose GPU writes have to go back out to its surface after the command buffer */
 - (BOOL)redwoodIsCopy;
 - (void)redwoodWriteBackCopy;
@@ -4344,7 +4347,7 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	 * the chroma is bilinear with each chroma sample centred between its two luma columns and rows
 	 * (weights 9:3:3:1, clamped at the edges), and write() changes neither plane.
 	 */
-	if (shape.pixel_format == 540 && s != NULL) {
+	if ((shape.pixel_format == 540 || shape.pixel_format == 500) && s != NULL) {
 		static size_t (*pc)(void *), (*wp)(void *, size_t), (*hp)(void *, size_t);
 		static uint32_t (*fmt)(void *);
 		if (pc == NULL) {
@@ -4374,13 +4377,35 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 			RW_AGAIN('E', "SURF", "no texture: an RGBA8 texture for an RGB8_420_2P surface: %s\n", why2);
 			return nil;
 		}
-		RW_AGAIN('I', "SURF", "MTLPixelFormatRGB8_420_2P over a '%c%c%c%c' surface (%ux%u): served as an "
-		    "RGBA8 copy (g = Y, r = Cr, b = Cb), converted when the surface changes\n",
-		    (char)(four >> 24), (char)(four >> 16), (char)(four >> 8), (char)four, shape.width, shape.height);
+		/* format 500: Metal's YCbCr-to-RGB view of the same planes (Photos' thumbnails), BT.601
+		 * unless the surface is tagged BT.709 (rw_ycbcr_to_rgb) */
+		int matrix = 0;
+		if (shape.pixel_format == 500) {
+			static CFTypeRef (*copy_value)(void *, CFStringRef);
+			if (copy_value == NULL) {
+				*(void **)&copy_value = dlsym(RTLD_DEFAULT, "IOSurfaceCopyValue");
+			}
+			CFTypeRef tag = copy_value != NULL ? copy_value(s, CFSTR("IOSurfaceYCbCrMatrix")) : NULL;
+			BOOL bt709 = tag != NULL && CFEqual(tag, CFSTR("ITU_R_709_2"));
+			if (tag != NULL) {
+				CFRelease(tag);
+			}
+			matrix = (four == '420f' ? 2 : 1) + (bt709 ? 2 : 0);
+			RW_AGAIN('I', "SURF", "format 500 over a '%c%c%c%c' surface (%ux%u): served as an RGBA8 copy, "
+			    "converted to RGB (BT.%s, %s range) when the surface changes\n",
+			    (char)(four >> 24), (char)(four >> 16), (char)(four >> 8), (char)four, shape.width,
+			    shape.height, bt709 ? "709" : "601", four == '420f' ? "full" : "video");
+		} else {
+			RW_AGAIN('I', "SURF", "MTLPixelFormatRGB8_420_2P over a '%c%c%c%c' surface (%ux%u): served as "
+			    "an RGBA8 copy (g = Y, r = Cr, b = Cb), converted when the surface changes\n",
+			    (char)(four >> 24), (char)(four >> 16), (char)(four >> 8), (char)four, shape.width,
+			    shape.height);
+		}
 		RedwoodMetalTexture *copy = [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self
 										texture:own
 										  shape:&shape];
 		[copy redwoodSetIOSurface:s plane:0];
+		[copy redwoodSetBiplanarMatrix:matrix];
 		[copy redwoodCopyBiplanarRGB];
 		return copy;
 	}
@@ -5073,6 +5098,11 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
 	[self redwoodRefreshCopy];
 }
 
+- (void)redwoodSetBiplanarMatrix:(int)matrix
+{
+	_biplanarMatrix = matrix;
+}
+
 - (void)redwoodCopyBiplanarRGB
 {
 	_biplanarRGB = YES;
@@ -5083,10 +5113,34 @@ rw_note_view(const struct rwa_texture_shape *from, NSUInteger format, NSUInteger
  * pixels r = Cr, g = Y, b = Cb, a = 255, the chroma filtered as an Apple GPU does it: chroma
  * sample k sits between luma 2k and 2k+1, so luma 2k takes 1/4 of k-1 and 3/4 of k, luma 2k+1
  * 3/4 of k and 1/4 of k+1, edges clamped; both directions, rounded to the nearest. */
+/*
+ * Format 500 (YCbCr to RGB over a 4:2:0 surface), as an Apple M4 computes it (~/s20-probes/f500 on
+ * the Mac, 13 December; fitted to within 0.12/255 over independent Y, Cb and Cr): the chroma filtered
+ * as for format 540 above, then R = kY Y + kRCr Cr + cR, G = kY Y + kGCb Cb + kGCr Cr + cG,
+ * B = kY Y + kBCb Cb + cB, in 0-255 units. BT.601 unless the surface's IOSurfaceYCbCrMatrix says
+ * ITU_R_709_2; video range for 420v, full range for 420f (whose chroma Apple scales by 255/256).
+ * Order: kY, kRCr, cR, kGCb, kGCr, cG, kBCb, cB.
+ */
+static const float rw_ycbcr_to_rgb[4][8] = {
+	{ 1.1644f, 1.5956f, -222.72f, -0.3913f, -0.8131f, 135.56f, 2.0176f, -277.06f },   /* 601 video */
+	{ 1.0000f, 1.3961f, -178.57f, -0.3426f, -0.7114f, 134.88f, 1.7653f, -226.10f },   /* 601 full */
+	{ 1.1644f, 1.7928f, -248.10f, -0.2133f, -0.5328f,  76.88f, 2.1122f, -289.00f },   /* 709 video */
+	{ 1.0000f, 1.5686f, -200.72f, -0.1863f, -0.4663f,  83.53f, 1.8481f, -236.53f },   /* 709 full */
+};
+
+static inline uint8_t
+rw_u8(float v)
+{
+	return v <= 0.0f ? 0 : v >= 255.0f ? 255 : (uint8_t)(v + 0.5f);
+}
+
 static void
 rw_biplanar_to_rgba(uint8_t *out, unsigned width, unsigned height, const uint8_t *luma, size_t luma_row,
-		    const uint8_t *chroma, size_t chroma_row, unsigned chroma_width, unsigned chroma_height)
+		    const uint8_t *chroma, size_t chroma_row, unsigned chroma_width, unsigned chroma_height,
+		    int matrix)
 {
+	const float *m = matrix >= 1 && matrix <= 4 ? rw_ycbcr_to_rgb[matrix - 1] : NULL;
+
 	for (unsigned y = 0; y < height; y++) {
 		unsigned k = y >> 1;
 		int ya = (y & 1) ? (int)k + 1 : (int)k - 1, yb = (int)k;   /* `ya` weight 1, `yb` weight 3 */
@@ -5103,11 +5157,20 @@ rw_biplanar_to_rgba(uint8_t *out, unsigned width, unsigned height, const uint8_t
 			if (xa < 0) xa = 0;
 			if (xa >= (int)chroma_width) xa = (int)chroma_width - 1;
 			if (xb >= (int)chroma_width) xb = (int)chroma_width - 1;
+			unsigned v[2];
 			for (unsigned c = 0; c < 2; c++) {
-				unsigned v = 9u * cn[2 * xb + c] + 3u * cn[2 * xa + c] + 3u * cf[2 * xb + c] + cf[2 * xa + c];
-				o[c == 0 ? 2 : 0] = (uint8_t)((v + 8) >> 4);   /* Cb -> b, Cr -> r */
+				v[c] = 9u * cn[2 * xb + c] + 3u * cn[2 * xa + c] + 3u * cf[2 * xb + c] + cf[2 * xa + c];
 			}
-			o[1] = l[x];
+			if (m == NULL) {
+				o[2] = (uint8_t)((v[0] + 8) >> 4);   /* Cb -> b */
+				o[0] = (uint8_t)((v[1] + 8) >> 4);   /* Cr -> r */
+				o[1] = l[x];
+			} else {
+				float yy = m[0] * l[x], cb = v[0] * (1.0f / 16), cr = v[1] * (1.0f / 16);
+				o[0] = rw_u8(yy + m[1] * cr + m[2]);
+				o[1] = rw_u8(yy + m[3] * cb + m[4] * cr + m[5]);
+				o[2] = rw_u8(yy + m[6] * cb + m[7]);
+			}
 			o[3] = 255;
 			o += 4;
 		}
@@ -5158,7 +5221,7 @@ rw_biplanar_to_rgba(uint8_t *out, unsigned width, unsigned height, const uint8_t
 
 	if (luma != NULL && chroma != NULL && cw > 0 && ch > 0) {
 		rw_biplanar_to_rgba(_biplanarPixels, _shape.width, _shape.height, luma, row_of_plane(_iosurface, 0),
-				    chroma, row_of_plane(_iosurface, 1), cw, ch);
+				    chroma, row_of_plane(_iosurface, 1), cw, ch, _biplanarMatrix);
 	}
 	unlock(_iosurface, 1, NULL);
 	const unsigned origin[3] = { 0, 0, 0 };
